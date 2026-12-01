@@ -27,7 +27,7 @@ Please refer to [NEWS](/NEWS.md) for the latest important updates and changes.
 
 ### If you like my work, you might also like my other projects:
 
-* [YTPTube](https://github.com/arabcoders/ytptube): Media download manager, automation interface, and media library preparation layer for yt-dlp.
+* [YTPTube](https://github.com/arabcoders/ytptube): Media downloader, automation, and library manager for yt-dlp.
 * [Millwright](https://github.com/arabcoders/millwright): Automation interface for FFmpeg.
 * [DCompose](https://github.com/arabcoders/dcompose): Manage your servers/nodes compose stacks from one WebUI.
 
