@@ -474,7 +474,11 @@ class Import
                     options: $context->getHttpOptions(),
                     success: $handle($logContext),
                     error: $error($logContext),
-                    extras: ['logContext' => $logContext, iHttp::class => $this->http],
+                    extras: [
+                        'logContext' => $logContext,
+                        iHttp::class => $this->http,
+                        Options::IMPORT_BATCH => ag($opts, Options::IMPORT_BATCH) instanceof Closure,
+                    ],
                 );
             } catch (Throwable $e) {
                 $this->logger->error(
@@ -587,7 +591,11 @@ class Import
                         options: $context->getHttpOptions(),
                         success: $handle($logContext),
                         error: $error($logContext),
-                        extras: ['logContext' => $logContext, iHttp::class => $this->http],
+                        extras: [
+                            'logContext' => $logContext,
+                            iHttp::class => $this->http,
+                            Options::IMPORT_BATCH => ag($opts, Options::IMPORT_BATCH) instanceof Closure,
+                        ],
                     );
                 } catch (Throwable $e) {
                     $this->logger->error(
@@ -998,14 +1006,19 @@ class Import
                 return;
             }
 
-            $opts = [
+            $mappingOptions = [
                 Options::AFTER => ag($opts, Options::AFTER, null),
                 Options::IMPORT_METADATA_ONLY => true === (bool) ag($context->options, Options::IMPORT_METADATA_ONLY),
                 Options::DISABLE_MARK_UNPLAYED => true === (bool) ag($context->options, Options::DISABLE_MARK_UNPLAYED),
                 Options::FORCE_FULL => true === (bool) ag($context->options, Options::FORCE_FULL),
             ];
 
-            $mapper->add(entity: $entity, opts: $opts);
+            $stage = ag($opts, Options::IMPORT_BATCH);
+            if ($stage instanceof Closure) {
+                $stage($entity, $mappingOptions);
+            } else {
+                $mapper->add($entity, $mappingOptions);
+            }
         } catch (Throwable $e) {
             $this->logger->error(
                 ...lw(

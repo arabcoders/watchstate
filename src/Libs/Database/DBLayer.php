@@ -149,13 +149,17 @@ final class DBLayer implements LoggerAwareInterface
      *
      * @return bool Returns true on success, false on failure.
      */
-    private function start(): bool
+    private function start(bool $immediate = false): bool
     {
         if (true === $this->pdo->inTransaction()) {
             return false;
         }
 
-        $this->pdo->beginTransaction();
+        if (true === $immediate && 'sqlite' === $this->driver) {
+            $this->pdo->exec('BEGIN IMMEDIATE');
+        } else {
+            $this->pdo->beginTransaction();
+        }
 
         return true;
     }
@@ -227,7 +231,7 @@ final class DBLayer implements LoggerAwareInterface
         try {
             return $this->wrap(function (DBLayer $db, array $options = []) use ($callback, $autoStartTransaction) {
                 if (true === $autoStartTransaction) {
-                    $db->start();
+                    $db->start(true === ($options['immediate'] ?? false));
                 }
 
                 $result = $callback($this, $options);

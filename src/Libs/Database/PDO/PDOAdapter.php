@@ -287,6 +287,24 @@ final class PDOAdapter implements iDB
     /**
      * @inheritdoc
      */
+    public function getRowsById(array $ids): array
+    {
+        if ([] === $ids) {
+            return [];
+        }
+
+        $rows = [];
+        $stmt = $this->db->select('state', conditions: [iState::COLUMN_ID => [DBLayer::IS_IN, $ids]]);
+        while (false !== ($row = $stmt->fetch(PDO::FETCH_ASSOC))) {
+            $rows[(int) $row[iState::COLUMN_ID]] = $row;
+        }
+
+        return $rows;
+    }
+
+    /**
+     * @inheritdoc
+     */
     public function getAll(?DateTimeInterface $date = null, array $opts = []): array
     {
         $arr = [];
@@ -585,17 +603,18 @@ final class PDOAdapter implements iDB
     /**
      * @inheritdoc
      */
-    public function transactional(Closure $callback): mixed
+    public function transactional(Closure $callback, array $options = []): mixed
     {
         return $this->db->transactional(function () use ($callback) {
+            $previous = $this->viaTransaction;
             $this->viaTransaction = true;
 
             try {
                 return $callback($this);
             } finally {
-                $this->viaTransaction = false;
+                $this->viaTransaction = $previous;
             }
-        });
+        }, options: $options);
     }
 
     /**

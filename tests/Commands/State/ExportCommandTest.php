@@ -5,16 +5,21 @@ declare(strict_types=1);
 namespace Tests\Commands\State;
 
 use App\Commands\State\ExportCommand;
+use App\Libs\Config;
 use App\Libs\Container;
+use App\Libs\Database\PdoFactory;
 use App\Libs\Entity\StateEntity;
 use App\Libs\Entity\StateInterface as iState;
 use App\Libs\LogSuppressor;
 use App\Libs\Mappers\ImportInterface as iImport;
 use App\Libs\QueueRequests;
 use App\Libs\TestCase;
+use DateTimeInterface;
 use Monolog\Handler\TestHandler;
 use Monolog\Level;
 use Monolog\Logger;
+use Monolog\LogRecord;
+use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\Console\Application;
@@ -293,6 +298,93 @@ final class ExportCommandTest extends TestCase
 
         $aliceConfig = Yaml::parseFile(self::$tmpPath . '/users/alice/servers.yaml');
         self::assertSame(1_700_000_150, ag($aliceConfig, 'fake_export.export.lastSync'));
+    }
+
+    public function test_paged_push_fallback(): void
+    {
+        $cursor = 1_700_000_000;
+        $backendOptions = ['export' => ['lastSync' => $cursor]];
+        $logger = $this->initFakeBackendApp(
+            mainBackends: $this->fakeBackendConfig('fallback', $backendOptions) + $this->fakeBackendConfig('push_target', $backendOptions),
+        );
+        $logs = new TestHandler();
+        $logger->pushHandler($logs);
+
+        $client = new class extends FakeBackendClient {
+            /** @var array<string,array<array<string>>> */
+            public static array $pushed = [];
+
+            /** @inheritdoc */
+            public function push(array $entities, QueueRequests $queue, ?DateTimeInterface $after = null): array
+            {
+                self::$pushed[$this->getName()][] = array_map(
+                    static fn(iState $entity): string => $entity->title,
+                    array_values($entities),
+                );
+
+                return parent::push($entities, $queue, $after);
+            }
+        };
+        Config::save('supported.fake', $client::class);
+
+        $database = (string) Config::get('database.file');
+        $pdo = Container::get(PdoFactory::class)->createForFile($database);
+        self::assertSame('wal', $pdo->query('PRAGMA journal_mode = WAL')->fetchColumn());
+        Container::getContainer()->addShared(PDO::class, $pdo, overwrite: true);
+        $context = $this->makeUserContext('main', $logger);
+
+        // Insert newest first, with a timestamp tie across the push batch boundary.
+        foreach (range(514, 0) as $item) {
+            $metadata = [
+                'push_target' => [iState::COLUMN_ID => $item, iState::COLUMN_META_DATA_ADDED_AT => $cursor],
+            ];
+            if (514 !== $item) {
+                $metadata['fallback'] = [iState::COLUMN_ID => $item];
+            }
+            $context->db->insert(StateEntity::fromArray([
+                iState::COLUMN_TYPE => iState::TYPE_MOVIE,
+                iState::COLUMN_TITLE => 'Movie ' . $item,
+                iState::COLUMN_VIA => 'push_target',
+                iState::COLUMN_UPDATED => $cursor,
+                iState::COLUMN_CREATED_AT => $cursor,
+                iState::COLUMN_UPDATED_AT => $cursor + (513 === $item ? 512 : $item),
+                iState::COLUMN_META_DATA => $metadata,
+            ]));
+        }
+
+        $writer = new PDO('sqlite:' . $database, options: [PDO::ATTR_TIMEOUT => 0]);
+        $commit = null;
+        $logger->pushProcessor(static function (LogRecord $record) use ($writer, $cursor, &$commit): LogRecord {
+            if (null === $commit && 'fake.push: visible info for {user}@{backend}' === $record->message) {
+                $update = $writer->prepare(
+                    "UPDATE state SET title = 'Imported Movie', updated_at = :updated_at WHERE title = 'Movie 514'",
+                );
+                $update->execute(['updated_at' => $cursor + 515]);
+                $commit = [$update->rowCount(), $writer->query('PRAGMA wal_checkpoint(TRUNCATE)')->fetchColumn()];
+            }
+
+            return $record;
+        });
+
+        $tester = $this->makeTester(new ExportCommand(
+            $this->createRuntimeMapper($logger),
+            new QueueRequests(),
+            $logger,
+            new LogSuppressor([]),
+            $this->createStub(iHttp::class),
+        ));
+        self::assertSame(ExportCommand::SUCCESS, $tester->execute(['--user' => 'main']));
+        self::assertFalse($logs->hasErrorRecords());
+        self::assertSame([1, 0], $commit, 'The concurrent update committed and the WAL checkpoint was not blocked.');
+
+        $expected = array_map(static fn(int $item): string => 'Movie ' . $item, [...range(1, 511), 513, 512, 514]);
+        self::assertSame(['push_target' => array_chunk($expected, 512)], $client::$pushed);
+        self::assertSame(
+            [['backend' => 'fallback', 'user' => 'main', 'after' => $cursor]],
+            FakeBackendClient::getCalls('export'),
+        );
+        $config = Yaml::parseFile(Config::get('backends_file'));
+        self::assertSame($cursor + 514, ag($config, 'push_target.export.lastSync'));
     }
 
     /**

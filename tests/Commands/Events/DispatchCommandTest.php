@@ -12,10 +12,13 @@ use App\Libs\Events\Queue\EventEnvelope;
 use App\Libs\Events\Queue\EventTransportInterface;
 use App\Libs\Events\Queue\FilesystemEventTransport;
 use App\Libs\Extends\LogMessageProcessor;
+use App\Libs\Options;
 use App\Libs\TestCase;
+use App\Listeners\ProcessWebhookEvent;
 use App\Model\Events\Event;
 use App\Model\Events\EventsRepository;
 use App\Model\Events\EventsTable;
+use App\Model\Events\EventStatus;
 use Monolog\Handler\TestHandler;
 use Monolog\Level;
 use Monolog\Logger;
@@ -155,6 +158,45 @@ final class DispatchCommandTest extends TestCase
         self::assertSame(['ok' => true], $events[0]->event_data);
         self::assertSame('push://1', $events[0]->reference);
         self::assertSame(0, $transport->count());
+    }
+
+    public function test_webhook_replay(): void
+    {
+        $this->initTempDir();
+        Container::init();
+
+        $logger = new Logger('test');
+        $repo = new EventsRepository($this->createDb($logger)->getDBLayer());
+        $transport = new FilesystemEventTransport(self::$tmpPath . '/queue/events', claimAfterSeconds: 1);
+        $queue = new EventQueue($transport, $repo);
+        $queued = $queue->queue(ProcessWebhookEvent::NAME, ['body' => 'synthetic'], [Options::QUEUE_ONLY => true]);
+
+        [$claimed] = $transport->dequeue(1);
+        $journaled = $queue->materialize($claimed);
+        $journaled->status = EventStatus::SUCCESS;
+        $journaled->attempts = 1;
+        $repo->save($journaled);
+
+        // Leave the claim on disk as if the dispatcher stopped before acknowledging it.
+        self::assertIsString($claimed->ack);
+        self::assertTrue(touch($claimed->ack, time() - 2));
+        $command = new DispatchCommand(
+            new EventDispatcher(),
+            $repo,
+            $queue,
+            $transport,
+            $this->createStub(iCache::class),
+            $logger,
+        );
+        new ReflectionMethod(DispatchCommand::class, 'drainTransport')->invoke($command, 1);
+
+        $events = $repo->findAll([EventsTable::COLUMN_EVENT => ProcessWebhookEvent::NAME]);
+        self::assertCount(1, $events);
+        self::assertSame($queued->id, $claimed->id);
+        self::assertSame($claimed->id, $events[0]->id);
+        self::assertSame(EventStatus::SUCCESS, $events[0]->status);
+        self::assertSame(1, $events[0]->attempts);
+        self::assertFileDoesNotExist($claimed->ack);
     }
 
     private function event(): Event

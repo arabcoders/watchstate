@@ -44,7 +44,13 @@ final class EventQueue
      */
     public function materialize(EventEnvelope $envelope): EventInfo
     {
-        return $this->persist($envelope->event, $envelope->data, $envelope->opts);
+        if (null !== ag($envelope->opts, EventsTable::COLUMN_REFERENCE)) {
+            return $this->persist($envelope->event, $envelope->data, $envelope->opts);
+        }
+
+        $item = $this->createEntity($this->repo->getObject([]), $envelope->event, $envelope->data, $envelope->opts);
+
+        return $this->repo->insertTransported($envelope->id, $item, $envelope->opts);
     }
 
     private function persist(string $event, array $data, array $opts = []): EventInfo
@@ -124,7 +130,8 @@ final class EventQueue
 
     private function transportItem(string $event, array $data, array $opts): EventInfo
     {
-        $item = $this->createEntity(new EventInfo(['id' => generate_uuid()]), $event, $data, $opts);
+        $id = generate_uuid();
+        $item = $this->createEntity(new EventInfo(['id' => $id]), $event, $data, $opts);
 
         unset($opts[EventsRepository::class], $opts[Options::CACHE_ONLY], $opts[Options::CACHE_TTL], $opts[Options::QUEUE_ONLY]);
         $createdAt = $item->created_at instanceof DateTimeInterface
@@ -134,7 +141,13 @@ final class EventQueue
         $opts[EventsTable::COLUMN_CREATED_AT] = $createdAt;
         $opts['cached'] = true;
 
-        $this->transport->enqueue(EventEnvelope::create($event, $data, $opts));
+        $this->transport->enqueue(new EventEnvelope(
+            id: $id,
+            event: $event,
+            data: $data,
+            opts: $opts,
+            createdAt: (string) make_date(),
+        ));
 
         return $item;
     }

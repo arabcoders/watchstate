@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace App\Model\Events;
 
+use App\Libs\Options;
 use App\Model\Base\Traits\UsesBasicRepository;
 use App\Model\Events\Event as EntityItem;
 use App\Model\Events\EventsTable as EntityTable;
+use RuntimeException;
 
 class EventsRepository
 {
@@ -136,6 +138,61 @@ class EventsRepository
     public function save(EntityItem $object, array $opts = []): string
     {
         return $this->_save($object, useUUID: true, opts: $opts);
+    }
+
+    /**
+     * Insert the envelope once. A replay must keep the existing status and attempts.
+     */
+    public function insertTransported(string $id, EntityItem $object, array $opts = []): EntityItem
+    {
+        $object->id = $id;
+        $object->validate();
+
+        $sql = <<<'SQL'
+            INSERT INTO events (id, status, reference, event, event_data, options, attempts, logs, created_at, updated_at)
+            VALUES (:id, :status, :reference, :event, :event_data, :options, :attempts, :logs, :created_at, :updated_at)
+            ON CONFLICT(id) DO NOTHING
+            SQL;
+
+        if (1 === $this->db->query($sql, $object->getAll(transform: true), $opts)->rowCount()) {
+            $object->updatePrimaryData();
+            return $object;
+        }
+
+        return $this->findById($id) ?? throw new RuntimeException('The journal entry was removed during queue replay.');
+    }
+
+    /**
+     * Publish progress committed in a per-user database. Keep the ID so transfer can be retried.
+     *
+     * @param array<EntityItem> $events
+     */
+    public function publishImportProgress(array $events): void
+    {
+        $opts = [Options::FAIL_FAST_ON_LOCK => true];
+        $this->db->transactional(
+            function () use ($events, $opts): void {
+                foreach ($events as $event) {
+                    assert(null !== $event->id && null !== $event->reference, 'Imported progress requires an ID and reference.');
+                    if (null !== $this->findById($event->id)) {
+                        continue;
+                    }
+
+                    $previous = $this->findByReference($event->reference, opts: $opts);
+                    if (null !== $previous) {
+                        if ($previous->created_at > $event->created_at) {
+                            continue;
+                        }
+                        if (EventStatus::RUNNING !== $previous->status) {
+                            $this->remove($previous, $opts);
+                        }
+                    }
+
+                    $this->insertTransported($event->id, $event, $opts);
+                }
+            },
+            options: $opts + ['immediate' => true],
+        );
     }
 
     /**
