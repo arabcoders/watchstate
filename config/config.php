@@ -181,7 +181,7 @@ return (function () {
     $dbFile = ag($config, 'path') . '/db/' . PdoFactory::DB_FILE;
 
     $config['media_health'] = [
-        'keep' => max(1, (int) env('WS_MEDIA_HEALTH_KEEP', 3)),
+        'keep' => max(1, (int) env('WS_MEDIA_HEALTH_KEEP', 1)),
         'check_files' => (bool) env('WS_MEDIA_HEALTH_CHECK_FILES', false),
         'path' => ag($config, 'tmpDir') . '/media-health',
     ];
