@@ -7,6 +7,7 @@ namespace App\Libs\Mappers\Import;
 use App\Libs\Config;
 use App\Libs\Container;
 use App\Libs\Database\DatabaseInterface as iDB;
+use App\Libs\Database\DBLayer;
 use App\Libs\Entity\StateInterface as iState;
 use App\Libs\Guid;
 use App\Libs\Mappers\ImportInterface;
@@ -14,7 +15,10 @@ use App\Libs\Message;
 use App\Libs\Options;
 use App\Libs\UserContext;
 use App\Listeners\ProcessProgressEvent;
+use App\Model\Events\EventsRepository;
 use App\Model\Events\EventsTable;
+use App\Model\Events\EventStatus;
+use Closure;
 use DateTimeInterface as iDate;
 use Monolog\Level;
 use PDOException;
@@ -78,6 +82,9 @@ class DirectMapper implements ImportInterface
      * @var array<array-key,string>|null Cached default diff keys.
      */
     private ?array $defaultDiffKeys = null;
+
+    /** @var array<int,array<string,mixed>> */
+    private array $batchRows = [];
 
     /**
      * @var array<string,bool> Keys that require pointer refresh.
@@ -1138,6 +1145,154 @@ class DirectMapper implements ImportInterface
     }
 
     /**
+     * Check unchanged reports before taking the writer. Re-read any rows that will be reconciled.
+     *
+     * @param list<array{entity:iState,opts:array}> $batch
+     * @param Closure(Closure): mixed $write
+     */
+    public function addBatch(array $batch, Closure $write): void
+    {
+        $matches = [];
+        foreach ($batch as $index => $item) {
+            $id = $this->getPointer($item['entity'], indexedOnly: true);
+            if (true === is_int($id)) {
+                $matches[$index] = $id;
+            }
+        }
+
+        if (false === $this->inTraceMode() && false === $this->inDryRunMode()) {
+            $rows = $this->db->getRowsById(array_values(array_unique($matches)));
+            $unchanged = [];
+            foreach ($batch as $index => $item) {
+                $entity = $item['entity'];
+                $row = $rows[$matches[$index] ?? 0] ?? null;
+                if (
+                    null === $row
+                    || null === ($counter = $this->batchReportSkipCounter($entity::fromArray($row), $entity, $item['opts']))
+                ) {
+                    // Earlier writes can change the match or decision for every report after this one.
+                    break;
+                }
+
+                unset($batch[$index], $matches[$index]);
+                $key = "{$entity->via}.{$entity->type}.{$counter}";
+                $unchanged[$key] = ($unchanged[$key] ?? 0) + 1;
+            }
+            foreach ($unchanged as $key => $count) {
+                Message::increment($key, $count);
+            }
+        }
+
+        if ([] === $batch) {
+            return;
+        }
+
+        $write(function () use ($batch, $matches): void {
+            $this->batchRows = $this->db->getRowsById(array_values(array_unique($matches)));
+            try {
+                foreach ($batch as $item) {
+                    $this->add($item['entity'], $item['opts']);
+                }
+
+                if ([] !== $this->progressItems && false === $this->inDryRunMode()) {
+                    $this->queueProgress([
+                        EventsRepository::class => new EventsRepository($this->db->getDBLayer()),
+                        Options::FAIL_FAST_ON_LOCK => true,
+                        'cached' => true,
+                    ]);
+                }
+            } finally {
+                $this->batchRows = [];
+            }
+        });
+    }
+
+    /**
+     * Move committed progress from the user's journal to the dispatcher's journal.
+     */
+    public function publishImportProgress(): void
+    {
+        if (null === $this->userContext || 'main' === $this->userContext->name || true === $this->inDryRunMode()) {
+            return;
+        }
+
+        $local = new EventsRepository($this->db->getDBLayer())
+            ->setSort(EventsTable::COLUMN_CREATED_AT)
+            ->setAscendingOrder()
+            ->setPerpage(128);
+        $criteria = [
+            EventsTable::COLUMN_EVENT => ProcessProgressEvent::NAME,
+            EventsTable::COLUMN_STATUS => EventStatus::PENDING->value,
+        ];
+        $opts = [Options::FAIL_FAST_ON_LOCK => true];
+
+        while ([] !== ($events = $local->findAll($criteria, opts: $opts))) {
+            $journal = Container::get(EventsRepository::class);
+            $journal->publishImportProgress($events);
+
+            $local->remove([
+                EventsTable::COLUMN_ID => [DBLayer::IS_IN, array_column($events, 'id')],
+            ], $opts);
+        }
+    }
+
+    private function batchReportSkipCounter(iState $local, iState $report, array $opts): ?string
+    {
+        if (
+            $local->watched !== $report->watched
+            || $local->type !== $report->type
+            || $local->season !== $report->season
+            || $local->episode !== $report->episode
+            || isset($opts[Options::LOG_TO_WRITER])
+            || isset($opts['diff_keys'])
+        ) {
+            return null;
+        }
+
+        $known = $local->getMetadata($report->via);
+        $after = $opts[Options::AFTER] ?? null;
+        if (
+            true === $after instanceof iDate
+            && $after->getTimestamp() >= $report->updated
+            && false === (bool) ag($opts, Options::IMPORT_METADATA_ONLY)
+            && false === $report->isTainted()
+        ) {
+            if (
+                [] === $known
+                || false === $report->hasGuids() && false === $report->hasRelativeGuid()
+                || true === $report->isEpisode() && $report->episode < 1
+                || false === $report->isWatched() && true === $local->shouldMarkAsUnplayed($report, $this->userContext)
+                // A replay qualifies as a progress update before normalization.
+                || true === $this->shouldProgressUpdate($local, $report, $opts)
+            ) {
+                return null;
+            }
+
+            if (true === (bool) ag($this->options, Options::MAPPER_ALWAYS_UPDATE_META)) {
+                $keys = [iState::COLUMN_META_DATA];
+                if (true === (clone $local)->apply($report, $keys)->isChanged($keys)) {
+                    return null;
+                }
+            }
+
+            return 'ignored_not_played_since_last_sync';
+        }
+
+        $reported = $report->getMetadata($report->via);
+        if (
+            [] === $reported
+            || $known !== array_replace_recursive($known, $reported)
+            || $local->guids !== array_replace_recursive($local->guids, $report->guids)
+            || $local->parent !== array_replace_recursive($local->parent, $report->parent)
+            || true === $local->shouldMarkAsUnplayed($report, $this->userContext)
+        ) {
+            return null;
+        }
+
+        return 'ignored_no_change';
+    }
+
+    /**
      * @inheritdoc
      */
     public function get(iState $entity): ?iState
@@ -1151,6 +1306,13 @@ class DirectMapper implements ImportInterface
         }
 
         $entity->id = $pointer;
+
+        if (isset($this->batchRows[$pointer])) {
+            $row = $this->batchRows[$pointer];
+            // A second report for this row must see changes from the first report.
+            unset($this->batchRows[$pointer]);
+            return $entity::fromArray($row);
+        }
 
         return $this->db->get($entity);
     }
@@ -1174,43 +1336,19 @@ class DirectMapper implements ImportInterface
      */
     public function commit(): array
     {
-        if (false === $this->inDryRunMode() && count($this->progressItems) >= 1) {
-            try {
-                $name = '{type}://{id}@{backend}';
-
-                $opts = ['unique' => true];
-
-                if (null !== $this->userContext) {
-                    $opts = ag_set($opts, Options::CONTEXT_USER, $this->userContext->name);
-                    $name = $name . '/' . $this->userContext->name;
-                }
-
-                foreach ($this->progressItems as $entity) {
-                    $eventOpts = $opts;
-                    $eventOpts[EventsTable::COLUMN_REFERENCE] = r($name, [
-                        'type' => $entity->type,
-                        'backend' => $entity->via,
-                        'id' => ag($entity->getMetadata($entity->via), iState::COLUMN_ID, '??'),
-                    ]);
-
-                    if (true === (bool) $entity->getContext(Options::REPLAY_PROGRESS, false)) {
-                        $eventOpts[Options::REPLAY_PROGRESS] = true;
-                    }
-
-                    queue_event(ProcessProgressEvent::NAME, [iState::COLUMN_ID => $entity->id], $eventOpts);
-                }
-            } catch (CacheInvalidArgumentException $e) {
-                $this->logger->error(
-                    ...lw(
-                        message: 'Failed to queue progress events. {exception.message}',
-                        context: [
-                            'mapper' => after_last(self::class, '\\'),
-                            ...exception_log($e),
-                        ],
-                        e: $e,
-                    ),
-                );
-            }
+        try {
+            $this->queueProgress();
+        } catch (CacheInvalidArgumentException $e) {
+            $this->logger->error(
+                ...lw(
+                    message: 'Failed to queue progress events. {exception.message}',
+                    context: [
+                        'mapper' => after_last(self::class, '\\'),
+                        ...exception_log($e),
+                    ],
+                    e: $e,
+                ),
+            );
         }
 
         $list = $this->actions;
@@ -1218,6 +1356,37 @@ class DirectMapper implements ImportInterface
         $this->reset();
 
         return $list;
+    }
+
+    private function queueProgress(array $opts = []): void
+    {
+        if (true === $this->inDryRunMode() || [] === $this->progressItems) {
+            return;
+        }
+
+        $name = '{type}://{id}@{backend}';
+        $opts['unique'] = true;
+        if (null !== $this->userContext) {
+            $opts[Options::CONTEXT_USER] = $this->userContext->name;
+            $name .= '/' . $this->userContext->name;
+        }
+
+        foreach ($this->progressItems as $entity) {
+            $eventOpts = $opts;
+            $eventOpts[EventsTable::COLUMN_REFERENCE] = r($name, [
+                'type' => $entity->type,
+                'backend' => $entity->via,
+                'id' => ag($entity->getMetadata($entity->via), iState::COLUMN_ID, '??'),
+            ]);
+
+            if (true === (bool) $entity->getContext(Options::REPLAY_PROGRESS, false)) {
+                $eventOpts[Options::REPLAY_PROGRESS] = true;
+            }
+
+            queue_event(ProcessProgressEvent::NAME, [iState::COLUMN_ID => $entity->id], $eventOpts);
+        }
+
+        $this->progressItems = [];
     }
 
     /**
@@ -1404,10 +1573,10 @@ class DirectMapper implements ImportInterface
      *
      * @return iState|int|string|bool int|string pointer for the object, or false if not registered.
      */
-    protected function getPointer(iState $entity): iState|int|string|bool
+    protected function getPointer(iState $entity, bool $indexedOnly = false): iState|int|string|bool
     {
         if (null !== $entity->id && null !== ($this->objects[$entity->id] ?? null)) {
-            if (true === $this->inTraceMode()) {
+            if (false === $indexedOnly && true === $this->inTraceMode()) {
                 $this->logger->debug("Matched via Direct id for '{type}:{name}'.", [
                     'name' => $entity->getName(),
                     'type' => $entity->type,
@@ -1421,7 +1590,7 @@ class DirectMapper implements ImportInterface
                 continue;
             }
 
-            if (true === $this->inTraceMode()) {
+            if (false === $indexedOnly && true === $this->inTraceMode()) {
                 $this->logger->debug("Matched via rGUID '{type}:{name}'.", [
                     'name' => $entity->getName(),
                     'type' => $entity->type,
@@ -1433,7 +1602,7 @@ class DirectMapper implements ImportInterface
         foreach ($entity->getPointers() as $key) {
             $lookup = $key . '/' . $entity->type;
             if (null !== ($this->pointers[$lookup] ?? null)) {
-                if (true === $this->inTraceMode()) {
+                if (false === $indexedOnly && true === $this->inTraceMode()) {
                     $this->logger->debug("Matched via GUID '{type}: {name}'.", [
                         'name' => $entity->getName(),
                         'type' => $entity->type,
@@ -1443,7 +1612,7 @@ class DirectMapper implements ImportInterface
             }
         }
 
-        if (null !== ($lazyEntity = $this->db->get($entity))) {
+        if (false === $indexedOnly && null !== ($lazyEntity = $this->db->get($entity))) {
             $this->objects[$lazyEntity->id] = $lazyEntity->id;
 
             $this->addPointers($lazyEntity, $lazyEntity->id, true);

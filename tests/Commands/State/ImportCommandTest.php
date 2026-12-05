@@ -26,6 +26,7 @@ use App\Libs\Options;
 use App\Libs\TestCase;
 use App\Libs\UserContext;
 use Closure;
+use DateTimeInterface as iDate;
 use Generator;
 use Monolog\Handler\TestHandler;
 use Monolog\Level;
@@ -253,6 +254,58 @@ final class ImportCommandTest extends TestCase
         self::assertSame('completed', $transactions[0]->context['outcome']);
         self::assertGreaterThanOrEqual(0.0, $transactions[0]->context['duration']);
         self::assertGreaterThanOrEqual(0.0, $transactions[0]->context['max_duration']);
+    }
+
+    public function test_batch_commit(): void
+    {
+        $logger = $this->initFakeBackendApp($this->fakeBackendConfig('pages'));
+        $this->initFileDatabase($logger);
+        $reader = new PDO((string) Config::get('database.dsn'));
+        $visible = null;
+        $metadataDrift = false;
+        $http = new MockHttpClient(static fn() => new MockResponse('page'));
+        $tester = $this->makeRequestCommand($logger, $http, function (iImport $_mapper, ?iDate $after, array $opts) use (
+            $reader,
+            &$visible,
+            &$metadataDrift,
+        ): array {
+            return [new Request(
+                method: Method::GET,
+                url: 'https://example.test/page',
+                success: function () use ($opts, $after, $reader, &$visible, &$metadataDrift): array {
+                    for ($id = 1; $id <= 129; $id++) {
+                        self::assertFalse(Container::get(PDO::class)->inTransaction());
+                        $entity = $this->pageState('pages');
+                        $entity->guids = [Guid::GUID_IMDB => 'tt' . (10000 + $id)];
+                        $entity->setMeta(iState::COLUMN_ID, $id, 'pages');
+                        if (true === $metadataDrift) {
+                            $entity->setMeta(iState::COLUMN_YEAR, '2021', 'pages');
+                        }
+                        $opts[Options::IMPORT_BATCH]($entity, [Options::AFTER => $after]);
+                        if (128 === $id) {
+                            $visible = (int) $reader->query('SELECT COUNT(*) FROM state')->fetchColumn();
+                        }
+                    }
+
+                    return [];
+                },
+                extras: [Options::IMPORT_BATCH => true],
+            )];
+        });
+
+        self::assertSame(ImportCommand::SUCCESS, $tester->execute([]));
+        self::assertSame(128, $visible);
+        self::assertSame(129, (int) $reader->query('SELECT COUNT(*) FROM state')->fetchColumn());
+
+        $metadataDrift = true;
+        Container::get(PDO::class)->exec('PRAGMA busy_timeout=0');
+        $reader->exec('BEGIN IMMEDIATE');
+        try {
+            self::assertSame(ImportCommand::SUCCESS, $tester->execute([]));
+            self::assertSame(129, $visible);
+        } finally {
+            $reader->rollBack();
+        }
     }
 
     public function test_order(): void

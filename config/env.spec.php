@@ -727,7 +727,7 @@ return (function () {
     $env[] = [
         'key' => 'WS_MEDIA_HEALTH_KEEP',
         'config' => 'media_health.keep',
-        'description' => 'Number of media health audit reports to keep.',
+        'description' => 'Number of media health audit reports to keep per result (completed or failed). Default: 1.',
         'type' => 'int',
     ];
 

@@ -71,6 +71,14 @@ interface DatabaseInterface
     public function get(iState $entity): ?iState;
 
     /**
+     * Load known state rows for an import batch.
+     *
+     * @param list<int> $ids
+     * @return array<int,array<string,mixed>>
+     */
+    public function getRowsById(array $ids): array;
+
+    /**
      * Load entities from database.
      *
      * @param iDate|null $date Get Entities That has changed since given time, if null get all.
@@ -155,12 +163,13 @@ interface DatabaseInterface
      * Wrap queries into single transaction.
      *
      * @param Closure(DatabaseInterface): mixed $callback
+     * @param array $options Transaction options.
      *
      * @return mixed Return value from callback.
      *
      * @throws PDOException if transaction fails.
      */
-    public function transactional(Closure $callback): mixed;
+    public function transactional(Closure $callback, array $options = []): mixed;
 
     /**
      * Fetch data from database.

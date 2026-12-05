@@ -22,6 +22,7 @@ use App\Libs\Message;
 use App\Libs\Options;
 use App\Libs\Stream;
 use App\Libs\UserContext;
+use Closure;
 use Monolog\Level;
 use Monolog\Logger;
 use Psr\Log\LoggerInterface as iLogger;
@@ -44,9 +45,16 @@ class ImportCommand extends Command
 
     public const string TASK_NAME = 'import';
 
+    private const int BATCH_SIZE = 128;
+
     private ?iDB $importDb = null;
 
     private ?iImport $importMapper = null;
+
+    /** @var list<array{entity:iState,opts:array}> */
+    private array $batch = [];
+
+    private ?Throwable $batchError = null;
 
     /** @var array{count:int,total:float,max:float,failures:int} */
     private array $transactionSummary = [
@@ -250,6 +258,10 @@ class ImportCommand extends Command
             $list = [];
             $userStart = microtime(true);
 
+            if ($userContext->mapper instanceof DirectMapper) {
+                $userContext->mapper->publishImportProgress();
+            }
+
             $this->logger->notice("Importing user '{identity.user}' play states.", [
                 'identity' => [
                     'user' => $userContext->name,
@@ -408,8 +420,9 @@ class ImportCommand extends Command
                     'since' => null === $after ? 'Beginning' : (string) $after,
                 ]);
 
-                array_push($queue, ...$backend['class']->pull($userContext->mapper, $after));
-
+                array_push($queue, ...$backend['class']->pull($userContext->mapper, $after, [
+                    Options::IMPORT_BATCH => $this->stageItem(...),
+                ]));
                 $syncDates[$name] = time();
             }
 
@@ -460,6 +473,8 @@ class ImportCommand extends Command
                 $transactionSummary = $this->transactionSummary;
                 $this->importDb = null;
                 $this->importMapper = null;
+                $this->batch = [];
+                $this->batchError = null;
                 $this->transactionSummary = [
                     'count' => 0,
                     'total' => 0.0,
@@ -519,6 +534,9 @@ class ImportCommand extends Command
                 ]);
             }
 
+            if ($userContext->mapper instanceof DirectMapper) {
+                $userContext->mapper->publishImportProgress();
+            }
             $operations = $userContext->mapper->commit();
 
             foreach ($syncDates as $name => $timestamp) {
@@ -632,6 +650,79 @@ class ImportCommand extends Command
         );
     }
 
+    private function stageItem(iState $entity, array $opts): void
+    {
+        if (null !== $this->batchError) {
+            return;
+        }
+
+        $this->batch[] = ['entity' => $entity, 'opts' => $opts + [Options::FAIL_FAST_ON_LOCK => true]];
+        if (self::BATCH_SIZE === count($this->batch)) {
+            try {
+                $this->commitBatch();
+            } catch (Throwable $e) {
+                // Backend parsers report item errors and continue. Abort the import at the response boundary.
+                $this->batchError = $e;
+            }
+        }
+    }
+
+    private function commitBatch(): void
+    {
+        if ([] === $this->batch) {
+            return;
+        }
+
+        $batch = $this->batch;
+        $this->batch = [];
+        $mapper = $this->importMapper;
+        assert($mapper instanceof iImport, 'An active import mapper is required to apply a batch.');
+
+        if ($mapper instanceof DirectMapper) {
+            $mapper->addBatch($batch, fn(Closure $apply) => $this->writeBatch($apply, immediate: true));
+            return;
+        }
+
+        foreach ($batch as $item) {
+            $mapper->add($item['entity'], $item['opts']);
+        }
+    }
+
+    private function writeBatch(Closure $process, bool $immediate = false): mixed
+    {
+        if (null === $this->importDb || true === $this->importMapper?->inDryRunMode()) {
+            return $process();
+        }
+
+        $startedAt = null;
+        try {
+            $write = static function () use (&$startedAt, $process): mixed {
+                $startedAt = hrtime(true);
+                return $process();
+            };
+            return $this->importDb->transactional(
+                $write,
+                options: $immediate
+                    ? [
+                        Options::FAIL_FAST_ON_LOCK => true,
+                        'immediate' => true,
+                    ] : [],
+            );
+        } catch (Throwable $e) {
+            if (null !== $startedAt) {
+                $this->transactionSummary['failures']++;
+            }
+            throw $e;
+        } finally {
+            if (null !== $startedAt) {
+                $duration = (hrtime(true) - $startedAt) / 1_000_000_000;
+                $this->transactionSummary['count']++;
+                $this->transactionSummary['total'] += $duration;
+                $this->transactionSummary['max'] = max($this->transactionSummary['max'], $duration);
+            }
+        }
+    }
+
     /**
      * Buffer one response before processing it and apply the same boundary to follow-up requests.
      *
@@ -643,6 +734,7 @@ class ImportCommand extends Command
     {
         $success = $request->success;
         $error = $request->error;
+        $batched = true === ag($request->extras, Options::IMPORT_BATCH, false);
         $fatal = null;
         $bufferFailure = null;
         $options = $request->options;
@@ -661,7 +753,7 @@ class ImportCommand extends Command
             method: $request->method,
             url: $request->url,
             options: $options,
-            success: function (iResponse $response) use ($success, &$fatal): mixed {
+            success: function (iResponse $response) use ($success, $batched, &$fatal): mixed {
                 try {
                     iterator_count(http_client_chunks($response));
                 } catch (Throwable $e) {
@@ -673,37 +765,19 @@ class ImportCommand extends Command
                     ? null
                     : $success($response, http_client_chunks($response));
 
-                if (null === $this->importDb || true === $this->importMapper?->inDryRunMode()) {
-                    try {
+                try {
+                    if ($batched) {
                         $followUps = $process();
-                    } catch (Throwable $e) {
-                        $fatal = $e;
-                        throw $e;
-                    }
-                } else {
-                    $startedAt = null;
-                    try {
-                        $followUps = $this->importDb->transactional(
-                            static function () use (&$startedAt, $process): mixed {
-                                $startedAt = hrtime(true);
-
-                                return $process();
-                            },
-                        );
-                    } catch (Throwable $e) {
-                        $fatal = $e;
-                        throw $e;
-                    } finally {
-                        if (null !== $startedAt) {
-                            $duration = (hrtime(true) - $startedAt) / 1_000_000_000;
-                            $this->transactionSummary['count']++;
-                            $this->transactionSummary['total'] += $duration;
-                            $this->transactionSummary['max'] = max($this->transactionSummary['max'], $duration);
-                            if (null !== $fatal) {
-                                $this->transactionSummary['failures']++;
-                            }
+                        if (null !== $this->batchError) {
+                            throw $this->batchError;
                         }
+                        $this->commitBatch();
+                    } else {
+                        $followUps = $this->writeBatch($process);
                     }
+                } catch (Throwable $e) {
+                    $fatal = $e;
+                    throw $e;
                 }
 
                 if ($followUps instanceof Request) {

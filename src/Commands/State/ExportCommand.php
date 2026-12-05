@@ -10,6 +10,7 @@ use App\Command;
 use App\Libs\Attributes\DI\Inject;
 use App\Libs\Attributes\Route\Cli;
 use App\Libs\Config;
+use App\Libs\Container;
 use App\Libs\Database\DatabaseInterface;
 use App\Libs\Entity\StateInterface as iState;
 use App\Libs\Enums\Http\Status;
@@ -25,8 +26,10 @@ use App\Libs\QueueRequests;
 use App\Libs\Stream;
 use App\Libs\UserContext;
 use Closure;
+use Generator;
 use Monolog\Level;
 use Monolog\Logger;
+use PDO;
 use Psr\Log\LoggerInterface as iLogger;
 use Symfony\Component\Console\Input\InputInterface as iInput;
 use Symfony\Component\Console\Input\InputOption;
@@ -48,6 +51,8 @@ class ExportCommand extends Command
     public const string ROUTE = 'state:export';
 
     public const string TASK_NAME = 'export';
+
+    private const int PUSH_BATCH_SIZE = 512;
 
     /**
      * Class Constructor.
@@ -211,9 +216,10 @@ class ExportCommand extends Command
         ]);
 
         foreach ($users as $userContext) {
+            $snapshot = null;
             try {
                 $cursorUpdatedAt = $this->getCursor($userContext);
-                $backends = $export = $push = $entities = [];
+                $backends = $export = $push = [];
                 $progressItems = [];
                 $collectProgress = null;
 
@@ -406,11 +412,13 @@ class ExportCommand extends Command
                         ],
                     ]);
 
-                    $entities = $userContext->db->getAll($lastSync, [
-                        Options::DATE_COLUMN => iState::COLUMN_UPDATED_AT,
-                    ]);
+                    [$snapshot, $total, $titles] = $this->snapshotRows(
+                        $userContext,
+                        $lastSync->getTimestamp(),
+                        true === $input->getOption('trace'),
+                    );
 
-                    if (count($entities) < 1 && count($export) < 1) {
+                    if (0 === $total && [] === $export) {
                         $this->logger->notice("No play state changes detected since '{date}' for '{identity.user}'.", [
                             'date' => (string) $lastSync,
                             'identity' => [
@@ -420,28 +428,17 @@ class ExportCommand extends Command
                         continue;
                     }
 
-                    if (count($entities) >= 1) {
+                    if (null !== $snapshot) {
                         $this->logger->info(
                             "Checking '{total}' media items for push mode compatibility for '{identity.user}'.",
-                            (static function () use ($entities, $input, $userContext): array {
-                                $context = [
-                                    'total' => number_format(count($entities)),
-                                    'identity' => [
-                                        'user' => $userContext->name,
-                                    ],
-                                ];
-
-                                if ($input->getOption('trace')) {
-                                    foreach ($entities as $entity) {
-                                        $context['items'][$entity->id] = $entity->getName();
-                                    }
-                                }
-
-                                return $context;
-                            })(),
+                            [
+                                'total' => number_format($total),
+                                'identity' => ['user' => $userContext->name],
+                                ...([] === $titles ? [] : ['items' => $titles]),
+                            ],
                         );
 
-                        foreach ($entities as $entity) {
+                        foreach ($this->readSnapshot($snapshot) as $entity) {
                             foreach ($backends as $backend) {
                                 $name = ag($backend, 'name');
 
@@ -558,9 +555,11 @@ class ExportCommand extends Command
                     ],
                 );
 
-                if (count($push) >= 1) {
-                    $this->push($userContext, $push, $entities, $collectProgress);
+                if ([] !== $push && null !== $snapshot) {
+                    $this->push($userContext, $push, $snapshot, $collectProgress);
                 }
+                $snapshot?->close();
+                $snapshot = null;
 
                 if (count($export) >= 1) {
                     $this->export(
@@ -698,6 +697,7 @@ class ExportCommand extends Command
                     ],
                 );
             } finally {
+                $snapshot?->close();
                 $this->queue->reset();
                 $userContext->mapper->reset();
             }
@@ -715,7 +715,7 @@ class ExportCommand extends Command
      *
      * @param UserContext $userContext The user context object.
      * @param array $backends An array of backends.
-     * @param array $entities An array of entities to be pushed.
+     * @param Stream $snapshot The local export rows.
      * @param Closure|null $collectProgress Collect resume positions for this export when requested.
      *
      * @return int The success status code.
@@ -723,7 +723,7 @@ class ExportCommand extends Command
     protected function push(
         UserContext $userContext,
         array $backends,
-        array $entities,
+        Stream $snapshot,
         ?Closure $collectProgress = null,
     ): int {
         $this->logger->notice("Push mode started for '{identity.user}: {backends}'.", [
@@ -740,16 +740,14 @@ class ExportCommand extends Command
             }
 
             assert($backend['class'] instanceof ClientInterface, 'Backend class must implement ClientInterface.');
-            $backend['class']->push(
-                entities: $entities,
-                queue: $this->queue,
-                after: null,
-            );
+            $after = (int) ag($backend, 'export.lastSync', 0);
+            foreach ($this->snapshotBatches($snapshot) as $batch) {
+                $backend['class']->push(entities: $batch, queue: $this->queue, after: null);
 
-            if (null !== $collectProgress) {
-                $after = (int) ag($backend, 'export.lastSync', 0);
-                foreach ($entities as $entity) {
-                    $collectProgress($entity, $name, $after);
+                if (null !== $collectProgress) {
+                    foreach ($batch as $entity) {
+                        $collectProgress($entity, $name, $after);
+                    }
                 }
             }
         }
@@ -762,6 +760,119 @@ class ExportCommand extends Command
         ]);
 
         return self::SUCCESS;
+    }
+
+    /**
+     * Copy raw SQLite rows so all destinations use the same local state and no cursor stays open during HTTP.
+     *
+     * @return array{Stream|null,int,array<int,string>}
+     */
+    private function snapshotRows(UserContext $userContext, int $after, bool $trace): array
+    {
+        $rows = $userContext->db->getDBLayer()->query('SELECT * FROM state WHERE updated_at > :after', ['after' => $after]);
+        $snapshot = null;
+        $count = 0;
+        $titles = [];
+        $class = true === $trace ? Container::get(iState::class) : null;
+
+        try {
+            while (false !== ($row = $rows->fetch(PDO::FETCH_ASSOC))) {
+                $snapshot ??= $this->openSnapshot();
+                $data = serialize($row);
+                $record = pack('N', strlen($data)) . $data;
+                try {
+                    $written = $snapshot->write($record);
+                } catch (Throwable $e) {
+                    // The stream exception trace can contain the raw record.
+                    throw new RuntimeException('Unable to write the export snapshot. ' . $e->getMessage());
+                }
+                if (strlen($record) !== $written) {
+                    throw new RuntimeException('Unable to write the export snapshot.');
+                }
+                if (null !== $class) {
+                    $titles[(int) $row[iState::COLUMN_ID]] = $class::fromArray($row)->getName();
+                }
+                $count++;
+            }
+        } catch (Throwable $e) {
+            $snapshot?->close();
+            throw $e;
+        } finally {
+            $rows->closeCursor();
+        }
+
+        return [$snapshot, $count, $titles];
+    }
+
+    private function openSnapshot(): Stream
+    {
+        $directory = (string) Config::get('tmpDir');
+        if (false === is_dir($directory) || false === is_writable($directory)) {
+            throw new RuntimeException('The temporary directory is unavailable for export.');
+        }
+
+        $path = @tempnam($directory, 'export-');
+        if (false === $path) {
+            throw new RuntimeException('Unable to create a temporary export snapshot.');
+        }
+
+        $resource = @fopen($path, 'w+b');
+        // Keep the file open without leaving a copy of the records on disk after an interruption.
+        if (false === @unlink($path)) {
+            if (is_resource($resource)) {
+                fclose($resource);
+            }
+            throw new RuntimeException('Unable to unlink the temporary export snapshot.');
+        }
+        if (false === $resource) {
+            throw new RuntimeException('Unable to open the temporary export snapshot.');
+        }
+
+        return new Stream($resource);
+    }
+
+    /** @return Generator<int,iState> */
+    private function readSnapshot(Stream $snapshot): Generator
+    {
+        $snapshot->rewind();
+        $class = Container::get(iState::class);
+        while (true) {
+            $header = $snapshot->read(4);
+            if ('' === $header && true === $snapshot->eof()) {
+                return;
+            }
+            if (4 !== strlen($header)) {
+                throw new RuntimeException('The export snapshot ended before a complete row was read.');
+            }
+            $length = unpack('Nlength', $header)['length'];
+            $data = $snapshot->read($length);
+            if ($length !== strlen($data)) {
+                throw new RuntimeException('The export snapshot ended before a complete row was read.');
+            }
+            $row = unserialize($data, ['allowed_classes' => false]);
+            if (false === is_array($row)) {
+                throw new RuntimeException('Invalid row in the export snapshot.');
+            }
+
+            yield $class::fromArray($row);
+        }
+    }
+
+    /** @return Generator<int,array<int,iState>> */
+    private function snapshotBatches(Stream $snapshot): Generator
+    {
+        $batch = [];
+        foreach ($this->readSnapshot($snapshot) as $key => $entity) {
+            $batch[$key] = $entity;
+            if (self::PUSH_BATCH_SIZE === count($batch)) {
+                yield $batch;
+                $batch = [];
+            }
+        }
+
+        if ([] !== $batch) {
+            yield $batch;
+        }
     }
 
     /**

@@ -5,16 +5,22 @@ declare(strict_types=1);
 namespace Tests\Mappers\Import;
 
 use App\Libs\Config;
+use App\Libs\ConfigFile;
 use App\Libs\Container;
 use App\Libs\Entity\StateEntity;
 use App\Libs\Entity\StateInterface as iState;
 use App\Libs\Mappers\Import\DirectMapper;
 use App\Libs\Mappers\ImportInterface;
+use App\Libs\Message;
 use App\Libs\Options;
+use App\Libs\UserContext;
 use App\Listeners\ProcessProgressEvent;
 use App\Model\Events\EventsRepository;
 use App\Model\Events\EventsTable;
+use App\Model\Events\EventStatus;
+use Closure;
 use PHPUnit\Framework\Attributes\DataProvider;
+use RuntimeException;
 use Symfony\Component\Cache\Adapter\NullAdapter;
 use Symfony\Component\Cache\Psr16Cache;
 
@@ -25,6 +31,91 @@ class DirectMapperTest extends MapperAbstract
         $mapper = new DirectMapper($this->logger, $this->db, cache: new Psr16Cache(new NullAdapter()));
         $mapper->setOptions(options: ['class' => new StateEntity([])]);
         return $mapper;
+    }
+
+    #[DataProvider('batchUsers')]
+    public function test_batch_progress(string $user): void
+    {
+        $main = 'main' === $user;
+        $db = $main ? $this->db : $this->createDb($this->logger);
+        $journal = Container::get(EventsRepository::class);
+        $local = $main ? $journal : new EventsRepository($db->getDBLayer());
+        $cache = new Psr16Cache(new NullAdapter());
+        $mapper = new UserContext(
+            name: $user,
+            config: ConfigFile::open(self::$tmpPath . '/servers.yaml', 'yaml', autoCreate: true),
+            mapper: new DirectMapper($this->logger, $db, $cache)->setOptions(['class' => new StateEntity([])]),
+            cache: $cache,
+            db: $db,
+        )->mapper;
+        self::assertInstanceOf(DirectMapper::class, $mapper);
+
+        $movie = new StateEntity($this->testMovie);
+        $movie->watched = 0;
+        $movie->setMeta(iState::COLUMN_WATCHED, 0, $movie->via);
+        $movie->setMeta(iState::COLUMN_META_DATA_PROGRESS, 0, $movie->via);
+        $db->insert($movie);
+        $mapper->loadData();
+        $report = clone $movie;
+        $report->setMeta(iState::COLUMN_META_DATA_PROGRESS, 120000, $report->via);
+        $batch = [['entity' => $report, 'opts' => []]];
+        $criteria = [EventsTable::COLUMN_EVENT => ProcessProgressEvent::NAME];
+        $stop = new RuntimeException('Import interrupted.');
+
+        $this->checkException(
+            static fn() => $mapper->addBatch($batch, static function (Closure $apply) use ($db, $stop): void {
+                $db->transactional(static function () use ($apply, $stop): void {
+                    $apply();
+                    throw $stop;
+                });
+            }),
+            'An interrupted transaction must roll back the progress and the event.',
+            $stop,
+        );
+        self::assertSame(0, (int) $db->get($movie)->getMetadata($movie->via)[iState::COLUMN_META_DATA_PROGRESS]);
+        self::assertSame([], $local->findAll($criteria));
+        $mapper->reset()->loadData();
+
+        $this->checkException(
+            static fn() => $mapper->addBatch($batch, static function (Closure $apply) use ($db, $stop): void {
+                $db->transactional($apply);
+                throw $stop;
+            }),
+            'The event must survive an interruption after the state commits.',
+            $stop,
+        );
+        self::assertSame(120000, (int) $db->get($movie)->getMetadata($movie->via)[iState::COLUMN_META_DATA_PROGRESS]);
+        $committed = $local->findAll($criteria);
+        self::assertCount(1, $committed);
+        self::assertSame($movie->id, $committed[0]->event_data[iState::COLUMN_ID]);
+        self::assertSame($user, $committed[0]->options[Options::CONTEXT_USER]);
+
+        if (false === $main) {
+            self::assertSame([], $journal->findAll($criteria));
+            $journal->publishImportProgress($committed);
+            $delivered = $journal->findById($committed[0]->id);
+            $delivered->status = EventStatus::SUCCESS;
+            $journal->save($delivered);
+        }
+
+        $mapper->reset()->loadData();
+        $mapper->publishImportProgress();
+        $mapper->addBatch($batch, $db->transactional(...));
+        $mapper->commit();
+
+        $events = $journal->findAll($criteria);
+        self::assertCount(1, $events);
+        self::assertSame($committed[0]->id, $events[0]->id);
+        self::assertSame($main ? EventStatus::PENDING : EventStatus::SUCCESS, $events[0]->status);
+        if (false === $main) {
+            self::assertSame([], $local->findAll($criteria));
+        }
+    }
+
+    /** @return array<string,array{string}> */
+    public static function batchUsers(): array
+    {
+        return ['main' => ['main'], 'secondary' => ['alice']];
     }
 
     public function test_get_fully_loaded_conditions(): void
@@ -63,6 +154,39 @@ class DirectMapperTest extends MapperAbstract
         self::assertSame($this->testMovie[iState::COLUMN_UPDATED], $stored->updated);
         self::assertGreaterThanOrEqual($before, $stored->created_at);
         self::assertGreaterThanOrEqual($before, $stored->updated_at);
+    }
+
+    /**
+     * Stale metadata alone must not take the writer.
+     */
+    public function test_stale_batch(): void
+    {
+        $stored = new StateEntity($this->testMovie);
+        $this->db->commit([$stored]);
+        $mapper = $this->mapper;
+        self::assertInstanceOf(DirectMapper::class, $mapper);
+        $mapper->loadData();
+
+        $report = new StateEntity($this->testMovie);
+        $report->setMeta(iState::COLUMN_YEAR, '2021');
+        $batch = [['entity' => $report, 'opts' => [Options::AFTER => make_date($report->updated + 1)]]];
+        $transactions = 0;
+        $write = function (Closure $apply) use (&$transactions): void {
+            $transactions++;
+            $this->db->transactional($apply);
+        };
+
+        $mapper->addBatch($batch, $write);
+
+        self::assertSame(0, $transactions);
+        self::assertSame(1, Message::get("{$report->via}.movie.ignored_not_played_since_last_sync"));
+        self::assertSame('2020', ag($this->db->get($stored)->getMetadata($stored->via), iState::COLUMN_YEAR));
+
+        $mapper->setOptions([Options::MAPPER_ALWAYS_UPDATE_META => true]);
+        $mapper->addBatch($batch, $write);
+
+        self::assertSame(1, $transactions);
+        self::assertSame('2021', ag($this->db->get($stored)->getMetadata($stored->via), iState::COLUMN_YEAR));
     }
 
     public function test_tainted_progress(): void

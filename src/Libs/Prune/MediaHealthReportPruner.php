@@ -7,6 +7,7 @@ namespace App\Libs\Prune;
 use App\Libs\Attributes\Cli\Prune;
 use App\Libs\Attributes\DI\ForModel;
 use App\Libs\Config;
+use App\Libs\MediaHealthReportGenerator;
 use App\Models\MediaHealthReport;
 use App\Models\MediaHealthReportItem;
 use arabcoders\database\Orm\EntityRepository;
@@ -30,19 +31,20 @@ final class MediaHealthReportPruner
 
     public function __invoke(bool $execute): void
     {
-        $keep = max(1, (int) Config::get('media_health.keep', 3));
+        $keep = max(1, (int) Config::get('media_health.keep', 1));
 
-        $expired = $this->reports->findBy(
-            limit: null,
-            offset: $keep,
-            orderBy: ['generated_at' => 'DESC', 'id' => 'DESC'],
-            columns: ['id'],
-        );
-
-        $ids = array_values(array_filter(array_map(
-            static fn(MediaHealthReport $report): int => (int) $report->id,
-            $expired,
-        )));
+        $ids = [];
+        foreach ([MediaHealthReportGenerator::STATUS_COMPLETED, MediaHealthReportGenerator::STATUS_FAILED] as $status) {
+            $expired = $this->reports->findBy(
+                criteria: ['status' => $status],
+                offset: $keep,
+                orderBy: ['completed_at' => 'DESC', 'id' => 'DESC'],
+                columns: ['id'],
+            );
+            foreach ($expired as $report) {
+                $ids[] = (int) $report->id;
+            }
+        }
 
         if ([] === $ids) {
             $this->logger->debug('No old media health audit reports found.', [
@@ -56,8 +58,12 @@ final class MediaHealthReportPruner
         $count = $this->countRows($ids);
 
         if (true === $execute) {
-            $this->items->deleteWhere(Condition::in('report_id', $ids));
-            $this->reports->deleteWhere(Condition::in('id', $ids));
+            $this->reports
+                ->connection()
+                ->transaction(function () use ($ids): void {
+                    $this->items->deleteWhere(Condition::in('report_id', $ids));
+                    $this->reports->deleteWhere(Condition::in('id', $ids));
+                });
             $this->deleteExports($ids);
         }
 
