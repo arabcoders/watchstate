@@ -24,7 +24,7 @@ jobs:
       id-token: write
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.verify.outputs.url }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -43,14 +43,51 @@ jobs:
           --include-ref origin/dev
           --output "${{ runner.temp }}/changelog/CHANGELOG.json"
 
+      - name: Check release tag
+        if: github.ref_type == 'tag'
+        run: |
+          sha=$(git rev-parse "$GITHUB_REF^{commit}")
+          if ! jq -e --arg tag "$GITHUB_REF_NAME" --arg sha "$sha" \
+            'any(.[]; .tag == $tag and .full_sha == $sha)' "$RUNNER_TEMP/changelog/CHANGELOG.json"; then
+            echo "::error::Changelog is missing $GITHUB_REF_NAME at $sha. Check that the release is on master."
+            exit 1
+          fi
+
       - name: Upload commit history
         uses: actions/upload-pages-artifact@v5
         with:
           path: ${{ runner.temp }}/changelog
 
-      - name: Wait before deploying to Pages
-        run: sleep 5
-
       - name: Publish commit history
         id: deployment
+        continue-on-error: true
         uses: actions/deploy-pages@v5
+
+      - name: Wait before retrying
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 5
+
+      - name: Retry failed deployment
+        id: retry
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@v5
+
+      - name: Verify published changelog
+        id: verify
+        env:
+          PAGE_URL: ${{ steps.retry.outputs.page_url || steps.deployment.outputs.page_url }}
+        run: |
+          url="${PAGE_URL%/}/CHANGELOG.json"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          for attempt in {1..6}; do
+            if (( attempt > 1 )); then
+              sleep 5
+            fi
+            if curl -fsSL --max-time 10 "$url?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$attempt" \
+              -o "$RUNNER_TEMP/published.json" &&
+              cmp -s "$RUNNER_TEMP/changelog/CHANGELOG.json" "$RUNNER_TEMP/published.json"; then
+              exit 0
+            fi
+          done
+          echo "::error::Pages did not serve the generated changelog at $url"
+          exit 1

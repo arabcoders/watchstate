@@ -183,7 +183,7 @@ final class WorkerCommandTest extends TestCase
         $input = new ArrayInput([], $scheduler->getDefinition());
         $output = new BufferedOutput();
         $cmd = [
-            escapeshellarg(PHP_BINARY),
+            'php',
             '-r',
             escapeshellarg('echo getenv("WS_TASK_SCHEDULE_FROM"), ":", getenv("WS_TASK_SCHEDULE_TO");'),
             '--',
