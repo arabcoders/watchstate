@@ -171,23 +171,9 @@ class DataUtilTest extends TestCase
             'without() returns a new DataUtil object without the key.',
         );
 
-        $this->assertSame(
-            $this->query,
-            $obj->without('not_set')->getAll(),
-            'without() returns a new DataUtil object even if the key does not exist with same data.',
-        );
-
-        $this->assertNotSame(
-            spl_object_hash($obj),
-            spl_object_hash($obj->without('not_set')),
-            'without() Any mutation should return a new object. and the spl_object_hash() should not be the same.',
-        );
-
-        $this->assertNotSame(
-            spl_object_id($obj),
-            spl_object_id($obj->without('not_set')),
-            'without() Any mutation should return a new object. and the spl_object_id() should not be the same.',
-        );
+        $copy = $obj->without('not_set');
+        $this->assertNotSame($obj, $copy);
+        $this->assertSame($this->query, $copy->getAll());
     }
 
     public function test_dataUtil_jsonSerialize()
