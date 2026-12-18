@@ -343,7 +343,7 @@ jobs:
 
   docker-build-arm64:
     name: Build Container (arm64)
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     needs: [test, validate-build-config]
     if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.build)) && vars.BUILD_ARM64 != 'false'
     permissions:
