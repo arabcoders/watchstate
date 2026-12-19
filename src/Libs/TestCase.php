@@ -45,6 +45,11 @@ class TestCase extends \PHPUnit\Framework\TestCase
         $dir = self::$tmpPath;
         self::$tmpPath = null;
 
+        if (is_link($dir)) {
+            unlink($dir);
+            return;
+        }
+
         if (!is_dir($dir)) {
             return;
         }
@@ -319,6 +324,10 @@ class TestCase extends \PHPUnit\Framework\TestCase
 
             $full = $path . DIRECTORY_SEPARATOR . $item;
 
+            if (is_link($full)) {
+                continue;
+            }
+
             if (is_dir($full)) {
                 $this->forceChmodRecursive($full);
             } else {
@@ -335,7 +344,7 @@ class TestCase extends \PHPUnit\Framework\TestCase
         );
 
         foreach ($iterator as $file) {
-            if ($file->isDir()) {
+            if (!$file->isLink() && $file->isDir()) {
                 rmdir($file->getPathname());
             } else {
                 unlink($file->getPathname());

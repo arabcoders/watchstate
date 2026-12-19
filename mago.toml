@@ -49,3 +49,4 @@ no-empty-catch-clause = { enabled = false }
 no-redundant-use = { enabled = false }
 no-isset = { enabled = false }
 class-name = { enabled = false }
+excessive-method-length = { enabled = false }

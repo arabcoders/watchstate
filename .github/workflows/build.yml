@@ -70,14 +70,9 @@ jobs:
   test:
     name: Tests & Frontend Build
     runs-on: ubuntu-latest
-    container: shivammathur/node:php-8.5-24.04-amd64
     needs: [validate-build-config]
     permissions:
       contents: read
-    strategy:
-      fail-fast: true
-      matrix:
-        php: [8.5]
     steps:
       - name: Checkout (GitHub)
         if: env.REGISTRY == ''
@@ -99,24 +94,34 @@ jobs:
           with_date: "true"
           with_branch: "true"
 
-      - name: Setup PHP
-        uses: shivammathur/setup-php@v2
-        with:
-          php-version: ${{ matrix.php }}
-          extensions: pdo, mbstring, ctype, curl, sqlite3, redis
-          coverage: none
-          tools: composer:v2
+      - name: Set up FrankenPHP and Composer
+        run: |
+          bin=$(mktemp -d "${RUNNER_TEMP:-/tmp}/watchstate.XXXXXXXX")
+          runtime=$(docker create --pull=always ghcr.io/arabcoders/franken_builder:latest)
+          trap 'docker rm -v "$runtime"' EXIT
+          docker cp "$runtime:/usr/local/bin/frankenphp" "$bin/frankenphp"
+
+          composer=$(docker create --pull=always composer/composer:2-bin /composer)
+          trap 'docker rm -v "$runtime" "$composer"' EXIT
+          docker cp "$composer:/composer" "$bin/composer"
+
+          printf '%s\n' '#!/bin/sh' 'exec frankenphp php-cli "$@"' > "$bin/php"
+          chmod +x "$bin/"*
+          echo "$bin" >> "$GITHUB_PATH"
 
       - name: Get composer cache directory
         id: composer-cache
-        run: echo "COMPOSER_CACHE_DIR=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+        run: |
+          php -v
+          composer --version
+          echo "COMPOSER_CACHE_DIR=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
 
       - name: Restore cached dependencies
         uses: actions/cache@v6
         with:
           path: ${{ steps.composer-cache.outputs.COMPOSER_CACHE_DIR }}
-          key: "${{ matrix.php }}-composer-${{ hashFiles('**/composer.lock') }}"
-          restore-keys: ${{ matrix.php }}-composer-
+          key: frankenphp-composer-${{ hashFiles('composer.lock') }}
+          restore-keys: frankenphp-composer-
 
       - name: Install PHP dependencies
         run: composer install --prefer-dist --no-interaction --no-progress
@@ -182,9 +187,16 @@ jobs:
 
       - name: Generate CHANGELOG.json
         if: env.REGISTRY == '' && github.event_name != 'pull_request'
+        shell: bash
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          "${{ steps.setup-python.outputs.python-path }}" .github/scripts/generate_changelog.py --output ./frontend/exported/CHANGELOG.json
+          refs=()
+          if [[ "$GITHUB_REF" == refs/heads/dev ]]; then
+            # Release tags point to merge commits on master that dev does not contain.
+            refs=(--ref origin/master --include-ref HEAD)
+          fi
+          "${{ steps.setup-python.outputs.python-path }}" .github/scripts/generate_changelog.py \
+            "${refs[@]}" --output ./frontend/exported/CHANGELOG.json
 
       - name: Upload frontend build (GitHub)
         if: env.REGISTRY == '' && github.event_name != 'pull_request'
@@ -303,6 +315,20 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      - name: Build startup candidate
+        id: candidate
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/${{ env.ARCH }}
+          load: true
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=container-${{ github.ref_name }}-${{ env.ARCH }}
+          provenance: false
+
+      - name: Check WatchState startup
+        run: bash .github/scripts/smoke-test.sh "${{ steps.candidate.outputs.imageid }}"
+
       - name: Build and push
         uses: docker/build-push-action@v7
         with:
@@ -317,7 +343,7 @@ jobs:
 
   docker-build-arm64:
     name: Build Container (arm64)
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     needs: [test, validate-build-config]
     if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.build)) && vars.BUILD_ARM64 != 'false'
     permissions:
@@ -351,6 +377,12 @@ jobs:
         with:
           name: frontend-build
           path: frontend/exported/
+
+      - name: Set up ARM64 emulation
+        if: runner.arch != 'ARM64'
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -416,6 +448,20 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      - name: Build startup candidate
+        id: candidate
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/${{ env.ARCH }}
+          load: true
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=container-${{ github.ref_name }}-${{ env.ARCH }}
+          provenance: false
+
+      - name: Check WatchState startup
+        run: bash .github/scripts/smoke-test.sh "${{ steps.candidate.outputs.imageid }}"
+
       - name: Build and push
         uses: docker/build-push-action@v7
         with:
@@ -434,6 +480,8 @@ jobs:
     needs: [docker-build-amd64, docker-build-arm64]
     if: |
       !cancelled() && github.event_name != 'pull_request' &&
+      (vars.BUILD_AMD64 == 'false' || needs.docker-build-amd64.result == 'success') &&
+      (vars.BUILD_ARM64 == 'false' || needs.docker-build-arm64.result == 'success') &&
       (needs.docker-build-amd64.result == 'success' || needs.docker-build-arm64.result == 'success')
     permissions:
       packages: write

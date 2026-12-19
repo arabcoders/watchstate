@@ -659,19 +659,9 @@ abstract class MapperAbstract extends TestCase
         $mapper = clone $this->mapper;
         $mapper->setOptions([]);
 
-        $this->assertNotSame(
-            spl_object_hash($mapper),
-            spl_object_hash($mapper->withOptions(['test' => 'test'])),
-            'withOptions() Any mutation should return a new object. and the spl_object_hash() should not be the same.',
-        );
-
-        $this->assertEmpty(
-            $mapper->getOptions(),
-            'getOptions() should return an empty array as we have not set any options yet.',
-        );
-
-        $mapper = $mapper->withOptions(['test' => 'test']);
-
-        $this->assertSame(['test' => 'test'], $mapper->getOptions(), 'getOptions() should return the options we have set.');
+        $copy = $mapper->withOptions(['test' => 'test']);
+        $this->assertNotSame($mapper, $copy);
+        $this->assertEmpty($mapper->getOptions());
+        $this->assertSame(['test' => 'test'], $copy->getOptions());
     }
 }

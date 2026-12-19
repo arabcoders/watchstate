@@ -42,8 +42,6 @@ class DBLayerTest extends TestCase
                     )
                 SQL,
         );
-        $pdo->exec('DROP TABLE IF EXISTS "fts_table"');
-        $pdo->exec('CREATE VIRTUAL TABLE "fts_table" USING fts5( name, json_data);');
     }
 
     public function setUp(): void
@@ -517,12 +515,6 @@ class DBLayerTest extends TestCase
             ]),
         ]);
 
-        $data1 = $this->db->select('test', [], ['id' => 1])->fetch();
-        $data2 = $this->db->select('test', [], ['id' => 2])->fetch();
-
-        $this->db->insert('fts_table', ['name' => $data1['name'], 'json_data' => $data1['json_data']]);
-        $this->db->insert('fts_table', ['name' => $data2['name'], 'json_data' => $data2['json_data']]);
-
         $this->assertSame(
             1,
             $this->db
@@ -607,20 +599,6 @@ class DBLayerTest extends TestCase
             'JSON extract conditions should filter rows by extracted values.',
         );
 
-        $this->assertSame(
-            'test',
-            $this->db
-                ->select(
-                    'fts_table',
-                    [],
-                    [
-                        'name' => [DBLayer::IS_MATCH_AGAINST, ['name'], 'test'],
-                    ],
-                )
-                ->fetch(PDO::FETCH_ASSOC)['name'],
-            'Full-text conditions should match indexed rows.',
-        );
-
         $this->checkException(
             closure: fn() => $this->db->select(
                 'test',
@@ -650,7 +628,7 @@ class DBLayerTest extends TestCase
         $this->checkException(
             closure: fn() => $this->db
                 ->select(
-                    'fts_table',
+                    'test',
                     [],
                     [
                         'name' => [DBLayer::IS_MATCH_AGAINST, ['name']],
@@ -665,7 +643,7 @@ class DBLayerTest extends TestCase
         $this->checkException(
             closure: fn() => $this->db
                 ->select(
-                    'fts_table',
+                    'test',
                     [],
                     [
                         'name' => [DBLayer::IS_MATCH_AGAINST, 'name', 'test'],
@@ -680,7 +658,7 @@ class DBLayerTest extends TestCase
         $this->checkException(
             closure: fn() => $this->db
                 ->select(
-                    'fts_table',
+                    'test',
                     [],
                     [
                         'name' => [DBLayer::IS_MATCH_AGAINST, ['name'], ['test']],
@@ -691,5 +669,25 @@ class DBLayerTest extends TestCase
             exception: RuntimeException::class,
             exceptionMessage: 'IS_MATCH_AGAINST: expects parameter 2 to be string',
         );
+    }
+
+    public function test_fts5(): void
+    {
+        if (0 === (int) $this->pdo->query("SELECT sqlite_compileoption_used('ENABLE_FTS5')")->fetchColumn()) {
+            self::markTestSkipped('SQLite was built without FTS5.');
+        }
+
+        $this->pdo->exec('CREATE VIRTUAL TABLE fts_table USING fts5(name)');
+        $this->db->insert('fts_table', ['name' => 'test2']);
+        $this->db->insert('fts_table', ['name' => 'test']);
+
+        $matches = $this->db->select(
+            'fts_table',
+            ['name'],
+            [
+                'name' => [DBLayer::IS_MATCH_AGAINST, ['name'], 'test'],
+            ],
+        );
+        self::assertSame(['test'], $matches->fetchAll(PDO::FETCH_COLUMN));
     }
 }

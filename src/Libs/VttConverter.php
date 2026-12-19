@@ -17,9 +17,7 @@ final readonly class VttConverter
 
     public static function parse(string $contents): array
     {
-        $content = self::removeComments($contents);
-
-        $lines = mb_split("\n", $content);
+        $lines = self::removeComments($contents);
         $colonCount = 1;
         $internalFormat = [];
         $i = -1;
@@ -167,14 +165,16 @@ final readonly class VttConverter
         return gmdate('H:i:s', $seconds) . '.' . str_pad($decimal, 3, '0', STR_PAD_RIGHT);
     }
 
-    private static function removeComments($content): string
+    /**
+     * @return list<string>
+     */
+    private static function removeComments(string $content): array
     {
-        $lines = mb_split("\n", $content);
-        $lines = array_map('trim', $lines);
         $newLines = [];
         $isComment = false;
 
-        foreach ($lines as $line) {
+        foreach (explode("\n", $content) as $line) {
+            $line = trim($line);
             if ($isComment && strlen($line)) {
                 continue;
             }
@@ -186,7 +186,7 @@ final readonly class VttConverter
             $newLines[] = $line;
         }
 
-        return implode("\n", $newLines);
+        return $newLines;
     }
 
     private static function getLineParts(string $line, int $colonCount, int $timestampCount): array
