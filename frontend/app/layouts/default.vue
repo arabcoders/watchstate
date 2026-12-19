@@ -167,7 +167,7 @@
                 class="ws-header-artwork pointer-events-none absolute inset-x-0 top-0 -z-10 h-80"
                 :style="{ backgroundImage: `url(${effectiveBackgroundSrc})` }"
               />
-              <NewVersion v-if="newVersionIsAvailable" />
+              <NewVersion />
 
               <TaskScheduler
                 :forceShow="showScheduler"
@@ -275,13 +275,12 @@ import {
   nextTick,
   onBeforeUnmount,
   onMounted,
-  readonly,
   ref,
   useId,
   watch,
 } from 'vue';
 import { useBreakpoints, useStorage } from '@vueuse/core';
-import { navigateTo, useNuxtApp, useRoute } from '#app';
+import { navigateTo, useRoute } from '#app';
 import { useColorMode, useToast } from '#imports';
 import {
   NuxtLink,
@@ -364,25 +363,9 @@ type MobileSidebarSwipeMode = 'open' | 'close';
 
 const MOBILE_SIDEBAR_MIN_SWIPE_DISTANCE = 64;
 
-const useVersionUpdate = () => {
-  const newVersionIsAvailable = ref(false);
-  const nuxtApp = useNuxtApp();
-
-  nuxtApp.hooks.addHooks({
-    'app:manifest:update': () => {
-      newVersionIsAvailable.value = true;
-    },
-  });
-
-  return {
-    newVersionIsAvailable: readonly(newVersionIsAvailable),
-  };
-};
-
 const route = useRoute();
 const colorMode = useColorMode();
 registerToastController(useToast());
-const { newVersionIsAvailable } = useVersionUpdate();
 const auth = useAuth();
 const breakpoints = useBreakpoints({ mobile: 0, desktop: 640 });
 const systemStats = useSystemStats();

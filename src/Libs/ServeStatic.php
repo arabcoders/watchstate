@@ -190,7 +190,12 @@ final class ServeStatic implements LoggerAwareInterface
             );
         }
 
-        return $this->serveFile($request, new SplFileInfo($filePath));
+        $response = $this->serveFile($request, new SplFileInfo($filePath));
+        if ('/assets/builds/latest.json' === $request->getUri()->getPath()) {
+            return $response->withHeader('X-No-AccessLog', '1');
+        }
+
+        return $response;
     }
 
     private function serveFile(iRequest $request, SplFileInfo $file, bool $immutable = false): iResponse
