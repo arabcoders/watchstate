@@ -67,7 +67,16 @@ export default defineNuxtConfig({
       linkActiveClass: 'is-selected',
     },
   },
-  modules: ['./modules/guide-icons', '@nuxt/ui', '@vueuse/nuxt', '@nuxt/eslint'],
+  modules: [
+    './modules/guide-icons',
+    '@nuxt/ui',
+    '@vueuse/nuxt',
+    '@nuxt/eslint',
+    (_, nuxt) => {
+      nuxt.options.app.head.meta ??= [];
+      nuxt.options.app.head.meta.push({ name: 'watchstate-build', content: nuxt.options.buildId });
+    },
+  ],
   nitro: {
     sourceMap: isProd ? false : true,
     prerender: {
@@ -109,7 +118,7 @@ export default defineNuxtConfig({
   compatibilityDate: '2025-08-02',
   experimental: {
     payloadExtraction: 'client',
-    checkOutdatedBuildInterval: 1000 * 60 * 10,
+    checkOutdatedBuildInterval: false,
   },
   vite: {
     optimizeDeps: {

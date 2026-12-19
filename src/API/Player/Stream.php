@@ -83,6 +83,8 @@ final readonly class Stream
             $headers['Content-Range'] = sprintf('bytes %d-%d/%d', $start, $end, $size);
         }
 
+        set_time_limit(0);
+
         return api_response($status, body: BodyStream::make($path, 'rb'), headers: $headers);
     }
 

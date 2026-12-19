@@ -242,7 +242,11 @@ class ServeStaticTest extends TestCase
 
             $this->assertSame(Status::OK->value, $response->getStatusCode(), $path);
             $this->assertSame($cacheControl, $response->getHeaderLine('Cache-Control'), $path);
+            $this->assertSame('/assets/builds/latest.json' === $path, $response->hasHeader('X-No-AccessLog'), $path);
         }
+
+        $response = $server->serve($this->createRequest('GET', '/assets/builds/latest.json?t=123'));
+        $this->assertSame('1', $response->getHeaderLine('X-No-AccessLog'));
 
         file_put_contents(self::$tmpPath . '/assets/index.html', '<html>fallback</html>');
         $response = $server->serve($this->createRequest('GET', '/assets/Missing1.js'));
