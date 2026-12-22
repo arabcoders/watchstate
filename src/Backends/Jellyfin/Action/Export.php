@@ -198,42 +198,10 @@ class Export extends Import
                 );
             }
 
-            if ($rItem->watched === $entity->watched) {
-                $remoteProgress = (int) ag($item, 'UserData.PlaybackPositionTicks', 0);
-                if (true === $entity->isWatched() && true === $rItem->isWatched() && $remoteProgress > 0) {
-                    if (true === array_key_exists((string) ag($item, 'Id'), $sessions)) {
-                        $this->logger->notice(
-                            message: "Not clearing '{identity.user}@{identity.backend}' {item.type} '{item.title}' watched item progress. The item is playing right now.",
-                            context: [
-                                ...$logContext,
-                                'operation' => 'export.skip',
-                                'error' => 'currently_playing',
-                            ],
-                        );
+            $remoteProgress = (int) ag($item, 'UserData.PlaybackPositionTicks', 0);
+            $clearProgress = true === $entity->isWatched() && true === $rItem->isWatched() && 0 < $remoteProgress;
 
-                        return;
-                    }
-
-                    $lastPlayed = make_date($entity->updated)->format(Date::ATOM);
-                    $playState = 'Played';
-                    $requestContext = $logContext + ['play_state' => $playState];
-
-                    if (true === (bool) ag($context->options, Options::DRY_RUN, false)) {
-                        $this->logger->notice(
-                            message: "Queuing request to clear '{identity.user}@{identity.backend}' {item.type} '{item.title}' watched item progress.",
-                            context: [
-                                ...$requestContext,
-                                'progress' => format_duration((int) floor($remoteProgress / 1_00_00)),
-                            ],
-                        );
-                        return;
-                    }
-
-                    Message::increment("{$context->userContext->name}.{$context->backendName}.export");
-                    $queue->add($this->createProgressResetRequest($context, $item, $lastPlayed));
-                    return;
-                }
-
+            if ($rItem->watched === $entity->watched && false === $clearProgress) {
                 if (true === (bool) ag($context->options, Options::DEBUG_TRACE)) {
                     $this->logger->debug(
                         message: "Ignoring '{identity.user}@{identity.backend}' - '{item.title}'. {item.type} play state is identical.",
@@ -267,12 +235,42 @@ class Export extends Import
                 return;
             }
 
+            $lastPlayed = make_date($entity->updated)->format(Date::ATOM);
+            if (true === $clearProgress) {
+                if (true === array_key_exists((string) ag($item, 'Id'), $sessions)) {
+                    $this->logger->notice(
+                        message: "Not clearing '{identity.user}@{identity.backend}' {item.type} '{item.title}' watched item progress. The item is playing right now.",
+                        context: [
+                            ...$logContext,
+                            'operation' => 'export.skip',
+                            'error' => 'currently_playing',
+                        ],
+                    );
+                    return;
+                }
+
+                if (true === (bool) ag($context->options, Options::DRY_RUN, false)) {
+                    $this->logger->notice(
+                        message: "Queuing request to clear '{identity.user}@{identity.backend}' {item.type} '{item.title}' watched item progress.",
+                        context: [
+                            ...$logContext,
+                            'operation' => 'export.progress_reset',
+                            'play_state' => 'Played',
+                            'progress' => format_duration((int) floor($remoteProgress / 10_000)),
+                        ],
+                    );
+                    return;
+                }
+
+                Message::increment("{$context->userContext->name}.{$context->backendName}.export");
+                $queue->add($this->createProgressResetRequest($context, $item, $lastPlayed));
+                return;
+            }
+
             $url = $context->backendUrl->withPath(r('/Users/{user}/PlayedItems/{id}', [
                 'user' => $context->backendUser,
                 'id' => ag($item, 'Id'),
             ]));
-
-            $lastPlayed = make_date($entity->updated)->format(Date::ATOM);
 
             if ($context->clientName === JellyfinClient::CLIENT_NAME) {
                 $url = $url->withQuery(http_build_query(['DatePlayed' => $lastPlayed]));

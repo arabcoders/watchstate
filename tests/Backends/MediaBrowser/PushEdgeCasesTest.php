@@ -4,13 +4,16 @@ declare(strict_types=1);
 
 namespace Tests\Backends\MediaBrowser;
 
+use App\Backends\Emby\Action\GetSessions as EmbyGetSessions;
 use App\Backends\Emby\Action\Push as EmbyPush;
+use App\Backends\Jellyfin\Action\GetSessions as JellyfinGetSessions;
 use App\Backends\Jellyfin\Action\Push as JellyfinPush;
 use App\Libs\Entity\StateEntity;
 use App\Libs\Entity\StateInterface as iState;
 use App\Libs\Extends\HttpClient;
 use App\Libs\Extends\MockHttpClient;
 use App\Libs\QueueRequests;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Component\HttpClient\Response\MockResponse;
 
 class PushEdgeCasesTest extends MediaBrowserTestCase
@@ -96,6 +99,26 @@ class PushEdgeCasesTest extends MediaBrowserTestCase
         }
     }
 
+    /**
+     * @param class-string<JellyfinPush> $actionClass
+     * @param class-string<JellyfinGetSessions> $sessionsClass
+     */
+    #[DataProvider('provideBackends')]
+    public function test_push_newer_resume(string $clientName, string $actionClass, string $sessionsClass): void
+    {
+        $context = $this->makeContext($clientName);
+        $payload = $this->stoppedRewatch($context, $sessionsClass);
+        $entity = $this->makeEntity($context, watched: 1, updated: 1714447693);
+        $entity->setMeta(iState::COLUMN_META_DATA_PROGRESS, '643624');
+        $queue = new QueueRequests();
+
+        $action = new $actionClass($this->makeHttpWithPayload($payload), $this->logger);
+        $result = $action($context, [$entity], $queue);
+
+        self::assertTrue($result->isSuccessful());
+        self::assertSame(0, $queue->count());
+    }
+
     public function test_push_skips_not_found(): void
     {
         foreach ($this->provideBackends() as [$clientName, $actionClass]) {
@@ -161,11 +184,12 @@ class PushEdgeCasesTest extends MediaBrowserTestCase
         ));
     }
 
-    private function provideBackends(): array
+    /** @return array<array{string,class-string<JellyfinPush>,class-string<JellyfinGetSessions>}> */
+    public static function provideBackends(): array
     {
         return [
-            ['Jellyfin', JellyfinPush::class],
-            ['Emby',     EmbyPush::class],
+            ['Jellyfin', JellyfinPush::class, JellyfinGetSessions::class],
+            ['Emby',     EmbyPush::class,     EmbyGetSessions::class],
         ];
     }
 }

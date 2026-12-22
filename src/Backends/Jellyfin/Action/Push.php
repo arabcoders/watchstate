@@ -222,41 +222,10 @@ class Push
                 }
 
                 $isWatched = (int) (bool) ag($json, 'UserData.Played', false);
+                $remoteProgress = (int) ag($json, 'UserData.PlaybackPositionTicks', 0);
+                $clearProgress = 1 === $isWatched && true === $entity->isWatched() && 0 < $remoteProgress;
 
-                if ($entity->watched === $isWatched) {
-                    $remoteProgress = (int) ag($json, 'UserData.PlaybackPositionTicks', 0);
-                    if (true === $entity->isWatched() && $remoteProgress > 0) {
-                        if (true === array_key_exists((string) ag($json, 'Id'), $sessions)) {
-                            $this->logger->notice(
-                                message: "Not clearing '{identity.user}@{identity.backend}' {history.type} '#{history.id}: {history.title}' watched item progress. The item is playing right now.",
-                                context: [
-                                    ...$logContext,
-                                    'operation' => 'push.skip',
-                                    'error' => 'currently_playing',
-                                ],
-                            );
-
-                            continue;
-                        }
-
-                        $lastPlayed = make_date($entity->updated)->format(Date::ATOM);
-                        $requestContext = $logContext + ['play_state' => 'Played'];
-
-                        $this->logger->debug(
-                            message: "Queuing request to clear '{identity.user}@{identity.backend}' {history.type} '#{history.id}: {history.title}' watched item progress.",
-                            context: [
-                                ...$requestContext,
-                                'progress' => format_duration((int) floor($remoteProgress / 1_00_00)),
-                            ],
-                        );
-
-                        if (false === (bool) ag($context->options, Options::DRY_RUN, false)) {
-                            $queue->add($this->createProgressResetRequest($context, $json, $lastPlayed));
-                        }
-
-                        continue;
-                    }
-
+                if ($entity->watched === $isWatched && false === $clearProgress) {
                     $this->logger->info(
                         message: "Ignoring '{identity.user}@{identity.backend}' {history.type} '#{history.id}: {history.title}'. Play state is identical.",
                         context: [
@@ -307,6 +276,36 @@ class Push
                     }
                 }
 
+                $lastPlayed = make_date($entity->updated)->format(Date::ATOM);
+                if (true === $clearProgress) {
+                    if (true === array_key_exists((string) ag($json, 'Id'), $sessions)) {
+                        $this->logger->notice(
+                            message: "Not clearing '{identity.user}@{identity.backend}' {history.type} '#{history.id}: {history.title}' watched item progress. The item is playing right now.",
+                            context: [
+                                ...$logContext,
+                                'operation' => 'push.skip',
+                                'error' => 'currently_playing',
+                            ],
+                        );
+                        continue;
+                    }
+
+                    $this->logger->debug(
+                        message: "Queuing request to clear '{identity.user}@{identity.backend}' {history.type} '#{history.id}: {history.title}' watched item progress.",
+                        context: [
+                            ...$logContext,
+                            'operation' => 'push.progress_reset',
+                            'play_state' => 'Played',
+                            'progress' => format_duration((int) floor($remoteProgress / 10_000)),
+                        ],
+                    );
+
+                    if (false === (bool) ag($context->options, Options::DRY_RUN, false)) {
+                        $queue->add($this->createProgressResetRequest($context, $json, $lastPlayed));
+                    }
+                    continue;
+                }
+
                 $url = $context->backendUrl->withPath(
                     r('/Users/{user_id}/PlayedItems/{item_id}', [
                         'user_id' => $context->backendUser,
@@ -314,7 +313,6 @@ class Push
                     ]),
                 );
 
-                $lastPlayed = make_date($entity->updated)->format(Date::ATOM);
                 if ($context->clientName === JFC::CLIENT_NAME) {
                     $url = $url->withQuery(http_build_query(['DatePlayed' => $lastPlayed]));
                 }

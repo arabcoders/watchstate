@@ -7,6 +7,7 @@ namespace Tests\Backends\MediaBrowser;
 use App\Backends\Common\Cache;
 use App\Backends\Common\Context;
 use App\Backends\Jellyfin\Action\GetSessions;
+use App\Libs\Config;
 use App\Libs\ConfigFile;
 use App\Libs\Container;
 use App\Libs\Database\PDO\PDOAdapter;
@@ -93,6 +94,29 @@ abstract class MediaBrowserTestCase extends TestCase
         }
 
         return $this->fixtures[$key] ?? [];
+    }
+
+    /**
+     * @param class-string<GetSessions> $sessions
+     * @return array<string,mixed>
+     */
+    protected function stoppedRewatch(Context $context, string $sessions, int $threshold = 3600): array
+    {
+        Config::save('progress.threshold', $threshold);
+        Config::save('progress.minThreshold', 180);
+        Config::save('progress.minimum', 60_000);
+
+        Container::add($sessions, fn() => new $sessions(
+            $this->makeHttpClient($this->makeResponse([])),
+            $this->logger,
+            $context->userContext->cache,
+        ));
+
+        $item = $this->fixture('metadata');
+        $item['UserData']['Played'] = true;
+        $item['UserData']['LastPlayedDate'] = '2026-12-22T14:58:39+11:00';
+        $item['UserData']['PlaybackPositionTicks'] = 6_784_150_000;
+        return $item;
     }
 
     protected function makeHttpClient(MockResponse ...$responses): HttpClient
