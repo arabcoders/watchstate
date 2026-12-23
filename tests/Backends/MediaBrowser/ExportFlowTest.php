@@ -19,6 +19,7 @@ use App\Libs\Extends\HttpClient;
 use App\Libs\Extends\MockHttpClient;
 use App\Libs\Options;
 use App\Libs\QueueRequests;
+use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionMethod;
 use Symfony\Component\HttpClient\Response\MockResponse;
 
@@ -243,6 +244,37 @@ class ExportFlowTest extends MediaBrowserTestCase
         }
     }
 
+    /**
+     * @param class-string<JellyfinExport> $actionClass
+     * @param class-string<JellyfinGuid> $guidClass
+     * @param class-string<JellyfinGetSessions> $sessionsClass
+     */
+    #[DataProvider('provideBackends')]
+    public function test_export_newer_resume(
+        string $clientName,
+        string $actionClass,
+        string $guidClass,
+        string $sessionsClass,
+    ): void {
+        $context = $this->makeContext($clientName);
+        $item = $this->stoppedRewatch($context, $sessionsClass);
+        $entity = $this->makeLocalEntity($context, watched: 1, updated: 1714447693);
+        $entity->setMeta(iState::COLUMN_META_DATA_PROGRESS, '643624');
+        $queue = new QueueRequests();
+
+        $this->invokeProcess(
+            new $actionClass($this->makeQueueHttp(), $this->logger),
+            $context,
+            new $guidClass($this->logger)->withContext($context),
+            $this->buildMapper($context, $entity),
+            $item,
+            ['library' => ['id' => 'lib-1']],
+            ['queue' => $queue],
+        );
+
+        self::assertSame(0, $queue->count());
+    }
+
     public function test_export_ignores_not_found(): void
     {
         foreach ($this->provideBackends() as [$clientName, $actionClass, $guidClass]) {
@@ -407,7 +439,8 @@ class ExportFlowTest extends MediaBrowserTestCase
         };
     }
 
-    private function provideBackends(): array
+    /** @return array<array{string,class-string<JellyfinExport>,class-string<JellyfinGuid>,class-string<JellyfinGetSessions>}> */
+    public static function provideBackends(): array
     {
         return [
             ['Jellyfin', JellyfinExport::class, JellyfinGuid::class, JellyfinGetSessions::class],

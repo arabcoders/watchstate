@@ -155,6 +155,24 @@ final class ParseWebhook
             ]);
         }
 
+        if ('media.stop' === $event && PlexClient::clientId() === ag($json, 'Player.uuid')) {
+            return new Response(
+                status: false,
+                error: new Error(
+                    message: "Ignoring '{identity.user}@{identity.backend}' {event} for #{item.id} from WatchState's timeline update.",
+                    context: [
+                        ...$logContext,
+                        'item' => ['id' => $id, 'type' => $type],
+                        'event' => $event,
+                        'operation' => 'webhook.skip',
+                        'error' => 'timeline_echo',
+                    ],
+                    level: Levels::DEBUG,
+                ),
+                extra: ['http_code' => Status::OK->value],
+            );
+        }
+
         if (null !== ($ignoreIds = ag($context->options, 'ignore', null))) {
             $ignoreIds = array_map(trim(...), explode(',', (string) $ignoreIds));
         }

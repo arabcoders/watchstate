@@ -245,6 +245,15 @@ final class ParseWebhook
                 $entity = $entity->setContext(Options::REPLAY_PROGRESS, true);
             }
 
+            if (
+                'UserDataSaved' === $event
+                && true === $isPlayed
+                && 0 < (int) $progress
+                && true === in_array(ag($json, 'SaveReason'), ['PlaybackStart', 'PlaybackProgress', 'PlaybackFinished'], true)
+            ) {
+                $entity->setContext(Options::PROGRESS_SAVE, true);
+            }
+
             if (false === $entity->hasGuids() && false === $entity->hasRelativeGuid()) {
                 return new Response(
                     status: false,

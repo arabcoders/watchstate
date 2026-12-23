@@ -1085,7 +1085,8 @@ class DirectMapper implements ImportInterface
 
             if (false === $inDryRunMode) {
                 $this->db->update($local, $opts);
-                if (false === $replayProgress && null !== ($onStateUpdate = ag($opts, Options::STATE_UPDATE_EVENT, null))) {
+                $onStateUpdate = ag($opts, Options::STATE_UPDATE_EVENT);
+                if (null !== $onStateUpdate && false === $replayProgress && false === $this->isRewatchSave($cloned, $entity, $opts)) {
                     $onStateUpdate($local);
                 }
                 if (true === $progressChange && (false === $stateChange || true === $replayProgress)) {
@@ -1686,6 +1687,25 @@ class DirectMapper implements ImportInterface
         }
 
         return $playChanged;
+    }
+
+    private function isRewatchSave(iState $old, iState $new, array $opts): bool
+    {
+        if (false === $old->isWatched() || false === $new->isWatched()) {
+            return false;
+        }
+
+        if (true !== ($opts[Options::PROGRESS_SAVE] ?? $new->getContext(Options::PROGRESS_SAVE, false))) {
+            return false;
+        }
+
+        // A stop can repeat the last saved position without advancing it.
+        [$threshold, $minimum] = $this->getProgressThresholds();
+        return (
+            $threshold >= $minimum
+            && time() > ($old->updated + $threshold)
+            && $this->getProgressMinimum() < (int) ag($new->getMetadata($new->via), iState::COLUMN_META_DATA_PROGRESS)
+        );
     }
 
     /**

@@ -443,11 +443,9 @@ final class ProcessWebhookEvent
             Options::IS_GENERIC => $isGeneric,
             Options::CONTEXT_USER => $userContext->name,
             Options::FAIL_FAST_ON_LOCK => true,
+            Options::REPLAY_PROGRESS => (bool) $entity->getContext(Options::REPLAY_PROGRESS, false),
+            Options::PROGRESS_SAVE => (bool) $entity->getContext(Options::PROGRESS_SAVE, false),
         ];
-
-        if (true === (bool) $entity->getContext(Options::REPLAY_PROGRESS, false)) {
-            $opts[Options::REPLAY_PROGRESS] = true;
-        }
 
         if (null === $this->event) {
             return;
@@ -559,6 +557,7 @@ final class ProcessWebhookEvent
             Options::DISABLE_MARK_UNPLAYED => (bool) ag($options, Options::DISABLE_MARK_UNPLAYED),
             Options::FAIL_FAST_ON_LOCK => (bool) ag($options, Options::FAIL_FAST_ON_LOCK, false),
             Options::REPLAY_PROGRESS => (bool) ag($options, Options::REPLAY_PROGRESS, false),
+            Options::PROGRESS_SAVE => (bool) ag($options, Options::PROGRESS_SAVE, false),
             Options::STATE_UPDATE_EVENT => static fn(iState $state) => queue_push(
                 entity: $state,
                 userContext: $userContext,
