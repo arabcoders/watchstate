@@ -1095,6 +1095,8 @@ export interface ChangeSet {
     /** Commit date */
     date: string;
   }>;
+  /** Merge commits and their insertion positions in the commit list. */
+  merges?: Array<ChangeSet['commits'][number] & { position: number }>;
 }
 
 /**

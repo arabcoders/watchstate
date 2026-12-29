@@ -217,18 +217,17 @@ const query = ref<string>('');
 const latestOnly = useStorage<boolean>('changelog_latest_only', true);
 const openReleases = ref<Array<string>>([]);
 
-const visibleLogs = computed<Array<ChangeSet>>(() =>
-  latestOnly.value ? logs.value.slice(0, DEFAULT_LIMIT) : logs.value,
-);
-
 const filteredLogs = computed<Array<ChangeSet>>(() => {
   const search = query.value.trim().toLowerCase();
+  const visibleLogs = latestOnly.value
+    ? displayLogs.value.slice(0, DEFAULT_LIMIT)
+    : displayLogs.value;
 
   if (!search) {
-    return visibleLogs.value;
+    return visibleLogs;
   }
 
-  return visibleLogs.value
+  return visibleLogs
     .map((log) => {
       const tagMatches = log.tag.toLowerCase().includes(search);
       const filteredCommits =
@@ -290,8 +289,21 @@ const isInstalledRelease = (log: ChangeSet): boolean => {
   return 'Unreleased' !== log.tag && matchesInstalledSha(log.full_sha);
 };
 
+const displayLogs = computed<Array<ChangeSet>>(() =>
+  logs.value.map((log) => {
+    const installedMerge = log.merges?.find(isInstalledCommit);
+    if (!installedMerge || isInstalledRelease(log)) {
+      return log;
+    }
+
+    const commits = [...log.commits];
+    commits.splice(installedMerge.position, 0, installedMerge);
+    return { ...log, commits };
+  }),
+);
+
 const openCurrentReleases = (): void => {
-  const installedIndex = logs.value.findIndex(
+  const installedIndex = displayLogs.value.findIndex(
     (log) => matchesInstalledSha(log.full_sha) || log.commits?.some(isInstalledCommit),
   );
   const lastOpenIndex = 0 > installedIndex ? 0 : installedIndex;
