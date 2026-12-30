@@ -169,6 +169,9 @@ final class ParseWebhook
                 ...$opts,
             ]);
 
+            $isRewatch = false;
+            $isCompleted = false;
+
             if ('item.markplayed' === $event || 'playback.scrobble' === $event) {
                 $isPlayed = 1;
                 $lastPlayedAt = time();
@@ -185,6 +188,16 @@ final class ParseWebhook
                     ],
                     false,
                 );
+
+                if ('playback.stop' === $event) {
+                    $isCompleted =
+                        1 === $isPlayed && true === (bool) ag($json, ['Item.PlayedToCompletion', 'PlaybackInfo.PlayedToCompletion'], false);
+
+                    // -- Emby keeps a watched item as played when a rewatch is stopped early, but the event may not say so.
+                    $isRewatch = false === $isCompleted && (1 === $isPlayed || true === (bool) ag($obj, 'UserData.Played', false));
+
+                    $isPlayed = true === $isRewatch ? 1 : $isPlayed;
+                }
 
                 $lastPlayedAt = 0 === $isPlayed ? make_date(ag($json, 'Item.DateCreated'))->getTimestamp() : time();
             }
@@ -258,6 +271,8 @@ final class ParseWebhook
 
             $progress = null;
             if ($progCheck && null !== ($progress = ag($json, 'PlaybackInfo.PositionTicks', null))) {
+                // -- Emby reports the last position on completed items, there is nothing left to resume.
+                $progress = true === $isCompleted ? 0 : $progress;
                 $fields[iState::COLUMN_META_DATA][$context->backendName][iState::COLUMN_META_DATA_PROGRESS] = (string) floor(
                     $progress / 1_00_00,
                 ); // -- Convert to milliseconds.
@@ -270,6 +285,10 @@ final class ParseWebhook
                 opts: ['override' => $fields],
             )->setIsTainted(isTainted: true === in_array($event, self::WEBHOOK_TAINTED_EVENTS, true));
 
+            if (true === $isRewatch) {
+                $entity = $entity->setContext(Options::PROGRESS_SAVE, true);
+            }
+
             if (
                 1 === $isPlayed
                 && null !== $progress
@@ -279,7 +298,6 @@ final class ParseWebhook
                         'playback.pause',
                         'playback.unpause',
                         'playback.start',
-                        'playback.stop',
                     ],
                     true,
                 )

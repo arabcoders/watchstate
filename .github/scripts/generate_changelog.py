@@ -20,32 +20,44 @@ class Commit(TypedDict):
     date: str
 
 
+class MergeCommit(Commit):
+    position: int
+
+
 class ChangeSet(TypedDict):
     tag: str
     full_sha: str
     date: str
     commits: list[Commit]
+    merges: list[MergeCommit]
 
 
 def git(repo: Path, *args: str) -> str:
     return subprocess.check_output(["git", "-C", str(repo), *args], text=True, encoding="utf-8")
 
 
-def commits_between(repo: Path, refs: list[str], excluded: list[str]) -> list[Commit]:
+def commits_between(repo: Path, refs: list[str], excluded: list[str]) -> tuple[list[Commit], list[MergeCommit]]:
     output = git(
-        repo, "log", "--topo-order", "--no-merges", "-z", "--format=%H%x00%an%x00%cI%x00%B", *refs, "--not", *excluded
+        repo, "log", "--topo-order", "-z", "--format=%H%x00%P%x00%an%x00%cI%x00%B", *refs, "--not", *excluded
     )
     fields = output.split("\0")
-    return [
-        Commit(
+    commits: list[Commit] = []
+    merges: list[MergeCommit] = []
+    for sha, parents, author, date, message in zip(
+        fields[0::5], fields[1::5], fields[2::5], fields[3::5], fields[4::5], strict=False
+    ):
+        commit = Commit(
             sha=sha[:8],
             full_sha=sha,
             author=author,
             date=date,
             message="\n".join(line for line in message.splitlines() if not CO_AUTHORED_BY.match(line)).strip(),
         )
-        for sha, author, date, message in zip(fields[0::4], fields[1::4], fields[2::4], fields[3::4], strict=False)
-    ]
+        if " " in parents:
+            merges.append(MergeCommit(**commit, position=len(commits)))
+        else:
+            commits.append(commit)
+    return commits, merges
 
 
 def generate_changelog(repo: Path, *, ref: str = "HEAD", include_ref: str | None = None) -> list[ChangeSet]:
@@ -65,27 +77,31 @@ def generate_changelog(repo: Path, *, ref: str = "HEAD", include_ref: str | None
     unreleased_refs = [history[0]]
     if (
         include_ref is not None
-        and git(repo, "rev-list", "--max-count=1", "--no-merges", include_ref, "--not", history[0]).strip()
+        and git(repo, "rev-list", "--max-count=1", include_ref, "--not", history[0]).strip()
     ):
         unreleased_refs.insert(0, git(repo, "rev-parse", f"{include_ref}^{{commit}}").strip())
     refs = tags.copy()
     if len(unreleased_refs) > 1 or not tags or history[0] != tags[0][1]:
         refs.insert(0, ("Unreleased", unreleased_refs[0]))
 
-    return [
-        ChangeSet(
-            tag=name,
-            full_sha=sha,
-            date=git(repo, "show", "-s", "--format=%cI", sha).strip(),
-            # The oldest range has no lower bound, so it includes the root commit.
-            commits=commits_between(
-                repo,
-                unreleased_refs if name == "Unreleased" else [sha],
-                [older_sha for _, older_sha in refs[index + 1 :]],
-            ),
+    changes: list[ChangeSet] = []
+    for index, (name, sha) in enumerate(refs):
+        # The oldest range has no lower bound, so it includes the root commit.
+        commits, merges = commits_between(
+            repo,
+            unreleased_refs if name == "Unreleased" else [sha],
+            [older_sha for _, older_sha in refs[index + 1 :]],
         )
-        for index, (name, sha) in enumerate(refs)
-    ]
+        changes.append(
+            ChangeSet(
+                tag=name,
+                full_sha=sha,
+                date=git(repo, "show", "-s", "--format=%cI", sha).strip(),
+                commits=commits,
+                merges=merges,
+            )
+        )
+    return changes
 
 
 def main() -> None:
