@@ -74,6 +74,19 @@ final readonly class Context
     }
 
     /**
+     * Webhooks and ordinary lookups share item metadata only within the same account.
+     */
+    public function getMetadataCacheKey(string|int $id): string
+    {
+        return r('metadata_{client}_{backend}_{user}_{id}', [
+            'client' => $this->clientName,
+            'backend' => '' === (string) $this->backendId ? $this->backendName : $this->backendId,
+            'user' => '' === (string) $this->backendUser ? 'local_' . $this->userContext->name : $this->backendUser,
+            'id' => $id,
+        ]);
+    }
+
+    /**
      * Add a logger to the context, and return a new instance.
      *
      * @param iLogger $logger

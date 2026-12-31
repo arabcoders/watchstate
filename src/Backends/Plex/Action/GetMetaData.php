@@ -44,13 +44,8 @@ final class GetMetaData
             context: $context,
             fn: function () use ($context, $id, $opts) {
                 $cacheKey = null;
-                $isGeneric = true === (bool) ag($opts, Options::IS_GENERIC, false);
                 if (false === (bool) ag($opts, Options::NO_CACHE, false)) {
-                    $cacheKey = r('{client}_{split}_{id}_metadata', [
-                        'id' => $id,
-                        'client' => $context->clientName,
-                        'split' => true === $isGeneric ? $context->backendId : $context->backendName,
-                    ]);
+                    $cacheKey = $context->getMetadataCacheKey($id);
                 }
 
                 $url = $context
