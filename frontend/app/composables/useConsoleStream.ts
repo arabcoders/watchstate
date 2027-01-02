@@ -1,6 +1,6 @@
 import { computed, ref } from 'vue';
 import { useStorage } from '@vueuse/core';
-import { fetchEventSource } from '@microsoft/fetch-event-source';
+import { fetchEventSource } from 'fetch-sse-kit';
 import { request, formatCommandEcho, parse_api_response } from '~/utils';
 import { signBody } from '~/utils/signBody';
 import type { ConsoleSessionItem, GenericError, GenericResponse, PaginatedResponse } from '~/types';

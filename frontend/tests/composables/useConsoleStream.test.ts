@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
-import type { FetchEventSourceInit } from '@microsoft/fetch-event-source'
+import type { FetchEventSourceInit } from 'fetch-sse-kit'
 import { ref } from 'vue'
 
 let streamOptions: FetchEventSourceInit | null = null
@@ -8,7 +8,7 @@ mock.module('@vueuse/core', () => ({
   useStorage: <T>(_key: string, initialValue: T) => ref(initialValue),
 }))
 
-mock.module('@microsoft/fetch-event-source', () => ({
+mock.module('fetch-sse-kit', () => ({
   fetchEventSource: (_input: RequestInfo, options: FetchEventSourceInit): Promise<void> => {
     streamOptions = options
     return new Promise(() => {})

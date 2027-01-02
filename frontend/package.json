@@ -22,7 +22,7 @@
     },
     "dependencies": {
         "@iconify-json/lucide": "^1.2.166",
-        "@microsoft/fetch-event-source": "^2.0.1",
+        "fetch-sse-kit": "^0.1.0",
         "@noble/hashes": "^2.5.0",
         "@nuxt/eslint": "^1.17.0",
         "@nuxt/eslint-config": "^1.17.0",

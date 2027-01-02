@@ -124,7 +124,7 @@ export default defineNuxtConfig({
     optimizeDeps: {
       include: [
         'moment',
-        '@microsoft/fetch-event-source',
+        'fetch-sse-kit',
         '@xterm/addon-fit',
         '@xterm/xterm',
         'vuedraggable', // CJS
