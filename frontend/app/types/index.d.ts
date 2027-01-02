@@ -165,6 +165,15 @@ export interface RelatedHistoryResponse {
   events: Array<RelatedHistoryEvent>;
 }
 
+export interface FetchEventSourceInit {
+  headers: Record<string, string>;
+  signal: AbortSignal;
+  onopen?: (response: Response) => Promise<void>;
+  onmessage: (message: { id: string; event: string; data: string }) => void | Promise<void>;
+  onclose: () => void;
+  onerror?: (error: unknown) => number | undefined;
+}
+
 export interface ConsoleSessionItem {
   token: string;
   command: string;

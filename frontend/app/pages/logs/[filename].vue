@@ -352,7 +352,7 @@ import {
   USelect,
 } from '#components';
 import { useStorage } from '@vueuse/core';
-import { fetchEventSource } from '@microsoft/fetch-event-source';
+import { fetchEventSource } from '~/utils/fetchEventSource';
 import moment from 'moment';
 import EventView from '~/components/EventView.vue';
 import LogDetailsModal from '~/components/LogDetailsModal.vue';

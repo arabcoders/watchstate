@@ -1,15 +1,9 @@
 import { computed, ref } from 'vue';
 import { useStorage } from '@vueuse/core';
-import { fetchEventSource } from '@microsoft/fetch-event-source';
+import { fetchEventSource } from '~/utils/fetchEventSource';
 import { request, formatCommandEcho, parse_api_response } from '~/utils';
 import { signBody } from '~/utils/signBody';
 import type { ConsoleSessionItem, GenericError, GenericResponse, PaginatedResponse } from '~/types';
-
-type ConsoleEventMessage = {
-  id: string;
-  event: string;
-  data: string;
-};
 
 type PersistedConsoleSession = {
   token: string;
@@ -630,7 +624,7 @@ export function useConsoleStream() {
         setFatalError(message);
         throw new FatalConsoleStreamError(message);
       },
-      onmessage: (evt: ConsoleEventMessage): void => {
+      onmessage: (evt): void => {
         if (streamController !== controller) {
           return;
         }

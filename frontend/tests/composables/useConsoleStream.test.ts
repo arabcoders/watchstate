@@ -1,18 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
-import type { FetchEventSourceInit } from '@microsoft/fetch-event-source'
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
+import type { FetchEventSourceInit } from '~/types'
+import * as events from '~/utils/fetchEventSource'
 import { ref } from 'vue'
 
 let streamOptions: FetchEventSourceInit | null = null
 
 mock.module('@vueuse/core', () => ({
   useStorage: <T>(_key: string, initialValue: T) => ref(initialValue),
-}))
-
-mock.module('@microsoft/fetch-event-source', () => ({
-  fetchEventSource: (_input: RequestInfo, options: FetchEventSourceInit): Promise<void> => {
-    streamOptions = options
-    return new Promise(() => {})
-  },
 }))
 
 mock.module('~/utils', () => ({
@@ -83,9 +77,14 @@ beforeEach(() => {
     value: { localStorage: storage },
   })
   streamOptions = null
+  spyOn(events, 'fetchEventSource').mockImplementation((_input, options) => {
+    streamOptions = options
+    return new Promise<void>(() => {})
+  })
 })
 
 afterEach(() => {
+  mock.restore()
   consoleStream?.closeStreamView()
   consoleStream = null
   Reflect.deleteProperty(globalThis, 'window')
